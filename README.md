@@ -1,0 +1,63 @@
+# AGY Mobile Bridge
+
+Mirrors local Antigravity conversations to a phone PWA (Cloudflare Workers + D1). With the PC off you can keep chatting through the Gemini API; replies return to the PC as `mobile_handoff.md`.
+
+```
+PC sync.py  <-- HTTPS + SYNC_TOKEN -->  Worker + D1  <-- passphrase cookie -->  Phone
+```
+
+## Deploy (about 2 minutes)
+
+Needs Node.js, Python 3.9+, a Cloudflare account and a Gemini API key.
+
+```powershell
+cd c:\projects\agy-mobile-bridge\worker
+npm install
+npx wrangler login
+npx wrangler d1 create agy-mobile-bridge
+# Paste the printed database_id into wrangler.jsonc (replace REPLACE_WITH_D1_ID)
+npx wrangler d1 execute agy-mobile-bridge --remote --file=schema.sql
+
+# Generate random values; run twice (one passphrase, one sync token)
+py -c "import secrets; print(secrets.token_urlsafe(32))"
+
+npx wrangler secret put GEMINI_API_KEY
+npx wrangler secret put APP_PASSPHRASE
+npx wrangler secret put SYNC_TOKEN
+# If asked to create the Worker while adding the first secret, answer yes
+npx wrangler deploy
+```
+
+Then, on the PC:
+
+```powershell
+cd ..
+Copy-Item sync\config.example.json sync\config.json
+notepad sync\config.json          # set worker_url and sync_token
+py sync/sync.py --dry-run         # preview what would be uploaded
+py sync/sync.py --once
+```
+
+Open the Worker URL on the phone, sign in, and use "Add to Home screen".
+
+## Daily use
+
+| Command | Effect |
+|---|---|
+| `py sync/sync.py --watch` | Sync every `poll_seconds` until Ctrl+C |
+| `setup\install-startup.ps1` | Run the watcher hidden at logon |
+| `setup\uninstall-startup.ps1` | Remove that task |
+| `py -m unittest discover -s sync` | Run tests |
+
+If PowerShell blocks the scripts: `powershell -ExecutionPolicy Bypass -File setup\install-startup.ps1`.
+
+**Handoff:** back at the PC, tell the Antigravity agent to read `mobile_handoff.md` in that conversation's folder. It is not inserted into the Antigravity chat history.
+
+## Notes
+
+- **Privacy:** conversation text and `.md` artifacts are stored in your D1 database, and chat context is sent to the Gemini API. Secret scrubbing is pattern-based and best-effort; review `--dry-run` output and do not rely on it for sensitive projects.
+- **Passphrase:** there is no login rate limit and it also signs session cookies, so use a long random value. Changing it logs out all devices.
+- **Titles and pins:** read from Antigravity only when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set (run the sync from an Antigravity terminal), then cached. Otherwise the title is the first user message.
+- **Models:** set `GEMINI_FLASH_MODEL` / `GEMINI_PRO_MODEL` in `wrangler.jsonc`. If chat returns a Gemini 404, the model has been retired; use a current ID and redeploy.
+- **Reset:** after recreating the D1 database, delete `sync/.sync_state.json` to upload everything again.
+- **Local dev:** put the three secrets in `worker/.dev.vars`, run `npx wrangler d1 execute agy-mobile-bridge --local --file=schema.sql`, then `npm run dev`.

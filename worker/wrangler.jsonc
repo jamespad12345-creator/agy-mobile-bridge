@@ -1,0 +1,9 @@
+{
+  "name": "agy-mobile-bridge",
+  "main": "src/index.js",
+  "compatibility_date": "2026-01-01",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "agy-mobile-bridge", "database_id": "REPLACE_WITH_D1_ID" }
+  ],
+  "vars": { "GEMINI_FLASH_MODEL": "gemini-2.5-flash", "GEMINI_PRO_MODEL": "gemini-2.5-pro" }
+}

@@ -1,0 +1,186 @@
+import json, os, sys, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sync
+
+
+class SyncTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.brain = Path(tmp.name)
+
+    def transcript(self, records, cid="conv-1"):
+        path = self.brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(r) for r in records) + '\n{"partial', encoding="utf-8")
+        return path
+
+    def test_parse_transcript(self):
+        ts = "2026-01-01T00:00:00Z"
+        rec = lambda i, t, **kw: {"step_index": i, "type": t, "created_at": ts, **kw}
+        msgs = sync.parse_transcript(self.transcript([
+            rec(0, "USER_INPUT", content="hi"),
+            rec(1, "GENERIC", content="noise"),
+            rec(2, "PLANNER_RESPONSE", thinking="secret plan", tool_calls=[{"name": "x"}]),
+            rec(3, "PLANNER_RESPONSE", content="hello", thinking="hmm"),
+            rec(4, "USER_INPUT", content="  "),
+            rec(5, "USER_INPUT", content="x" * (sync.MSG_CAP + 50)),
+        ]))
+        self.assertEqual([(m["id"], m["role"]) for m in msgs], [("conv-1:0", "user"), ("conv-1:3", "assistant"), ("conv-1:5", "user")])
+        self.assertEqual(msgs[1]["content"], "hello")
+        self.assertEqual(msgs[0]["created_at"], "2026-01-01T00:00:00.000Z")
+        self.assertLess(len(msgs[2]["content"]), sync.MSG_CAP + 20)
+
+    def test_scrub_secrets(self):
+        pem = lambda kind: f"-----BEGIN {kind}PRIVATE KEY-----\nMIIabc\n-----END {kind}PRIVATE KEY-----"
+        for secret in ("AIza" + "A1" * 18, "sk-" + "a1" * 12, "ghp_" + "a1" * 18, "Bearer abc.def-ghi==",
+                       pem("RSA "), pem(""), "x-antigravity-csrf-token: 1234-abcd",
+                       '"x-antigravity-csrf-token": "1234-abcd"', "API_KEY='" + "z9" * 10 + "'"):
+            with self.subTest(secret=secret):
+                out = sync.scrub_secrets(f"before {secret} after")
+                self.assertIn("[REDACTED]", out)
+                self.assertNotIn(secret, out)
+                self.assertTrue(out.startswith("before "))
+        self.assertEqual(sync.scrub_secrets("task-management-system-design"), "task-management-system-design")
+
+    def test_scrub_new_patterns(self):
+        cases = [  # (text, secret value that must vanish)
+            ("password=hunter2hunter2", "hunter2hunter2"),
+            ("Token: 'abcd1234efgh'", "abcd1234efgh"),
+            ('"sync_token": "s3cr3t-v4lue-xyz"', "s3cr3t-v4lue-xyz"),
+            ("PASSPHRASE = correct-horse-battery", "correct-horse-battery"),
+            ("client_secret:zzzzyyyyxxxx", "zzzzyyyyxxxx"),
+            ("sk_live_51Habc123XYZ", "sk_live_51Habc123XYZ"),
+            ("SK_TEST_abcDEF987", "SK_TEST_abcDEF987"),
+            ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+            ("xoxb-1234-5678-abcdEFGH", "xoxb-1234-5678-abcdEFGH"),
+            ("XOXP-99-aa-bb", "XOXP-99-aa-bb"),
+            ("https://admin:p4ss@db.example.com/x", "admin:p4ss"),
+            ("bearer abc.def-ghi==", "abc.def-ghi=="),
+            ("BEARER xyz123", "xyz123"),
+        ]
+        for text, value in cases:
+            with self.subTest(text=text):
+                out = sync.scrub_secrets(f"before {text} after")
+                self.assertIn("[REDACTED]", out)
+                self.assertNotIn(value, out)
+                self.assertTrue(out.startswith("before "))
+        self.assertEqual(sync.scrub_secrets("https://admin:p4ss@db.example.com/x"), "https://[REDACTED]@db.example.com/x")
+        for benign in ("https://example.com:8080/path?a=b@c", "tokens are fine", "password: short"):
+            self.assertEqual(sync.scrub_secrets(benign), benign)
+
+    def test_scrub_runtime_literal_sync_token(self):
+        tok = "Zq9-literal-sync-tok"
+        self.assertEqual(sync.scrub_secrets(f"x {tok} y", [tok]), "x [REDACTED] y")
+        with mock.patch.object(sync, "LITERAL_SECRETS", []):
+            self.assertIn(tok, sync.clean(f"saw {tok}", 100))
+            cfg = self.brain / "config.json"
+            cfg.write_text(json.dumps({"worker_url": "https://w.example", "sync_token": tok}), encoding="utf-8")
+            with mock.patch.object(sync, "run_cycle"), mock.patch.object(sync, "STATE_FILE", self.brain / ".sync_state.json"):
+                self.assertEqual(sync.main(["--once", "--config", str(cfg)]), 0)
+            self.assertEqual(sync.clean(f"saw {tok} in transcript", 100), "saw [REDACTED] in transcript")
+
+    def test_write_mobile_handoff(self):
+        msg = {"id": "m1", "role": "user", "content": "from phone", "created_at": "2026-01-01T00:00:00.000Z"}
+        self.assertEqual(sync.write_mobile_handoff(self.brain, "conv-1", [msg]), ["m1"])
+        self.assertEqual(sync.write_mobile_handoff(self.brain, "conv-1", [msg, {**msg, "id": "m2"}]), ["m1", "m2"])
+        text = (self.brain / "conv-1" / sync.HANDOFF).read_text(encoding="utf-8")
+        self.assertEqual(text.count("<!-- msg:m1 -->"), 1)
+        self.assertEqual(text.count("<!-- msg:m2 -->"), 1)
+        with self.assertRaises(ValueError):
+            sync.write_mobile_handoff(self.brain, "../evil", [msg])
+
+    def test_incremental_hash_skip(self):
+        rec = {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-01-01T00:00:00Z", "content": "hi"}
+        state, sent = {"hashes": {}, "meta": {}}, []
+        build = lambda records: sync.build_payload("conv-1", self.transcript(records), {}, {})
+        self.assertEqual(sync.push_changed([build([rec])], state, sent.append), 1)
+        self.assertEqual(sync.push_changed([build([rec])], state, sent.append), 0)
+        self.assertEqual(sync.push_changed([build([rec, {**rec, "step_index": 1, "content": "more"}])], state, sent.append), 1)
+        self.assertEqual(len(sent), 2)
+
+    def test_failed_push_is_retried(self):
+        def boom(_):
+            raise OSError("offline")
+        state = {"hashes": {}}
+        self.assertEqual(sync.push_changed([{"id": "a", "content_hash": "h"}], state, boom), 0)
+        self.assertEqual(state["hashes"], {})
+
+    def test_lock_contention_exits_cleanly(self):
+        cfg = self.brain / "config.json"
+        cfg.write_text(json.dumps({"worker_url": "https://w.example", "sync_token": "t0k3n-abcdef"}), encoding="utf-8")
+        with mock.patch.object(sync, "STATE_FILE", self.brain / ".sync_state.json"), \
+                mock.patch.object(sync, "LITERAL_SECRETS", []), \
+                mock.patch.object(sync, "run_cycle") as cycle, mock.patch.object(sync, "log") as log:
+            held = sync.acquire_lock()
+            self.assertIsNotNone(held)
+            self.assertTrue((self.brain / ".sync.lock").exists())
+            try:
+                self.assertIsNone(sync.acquire_lock())  # second handle in contention
+                for mode in ("--once", "--watch"):
+                    with self.subTest(mode=mode):
+                        self.assertEqual(sync.main([mode, "--config", str(cfg)]), 0)
+                cycle.assert_not_called()
+                self.assertIn("another sync instance", log.call_args[0][0])
+                self.assertEqual(sync.main(["--dry-run", "--config", str(cfg)]), 0)  # dry run needs no lock
+                self.assertEqual(cycle.call_count, 1)
+            finally:
+                sync.release_lock(held)
+            self.assertEqual(sync.main(["--once", "--config", str(cfg)]), 0)  # free again -> runs
+            self.assertEqual(cycle.call_count, 2)
+            again = sync.acquire_lock()  # main released its lock
+            self.assertIsNotNone(again)
+            sync.release_lock(again)
+
+    def test_save_state_atomic(self):
+        path = self.brain / ".sync_state.json"
+        stale = self.brain / ".sync_state.stale.tmp"
+        stale.write_text("garbage", encoding="utf-8")
+        sync.save_state({"hashes": {"a": "1"}}, path)
+        sync.save_state({"hashes": {"a": "2"}, "meta": {}}, path)
+        self.assertEqual(sync.load_state(path)["hashes"], {"a": "2"})
+        self.assertEqual(stale.read_text(encoding="utf-8"), "garbage")  # untouched, no collision
+        self.assertEqual(sorted(p.name for p in self.brain.glob("*.tmp")), [stale.name])
+        with mock.patch.object(sync.os, "replace", side_effect=OSError("locked")):
+            with self.assertRaises(OSError):
+                sync.save_state({"hashes": {"a": "3"}}, path)
+        self.assertEqual(sync.load_state(path)["hashes"], {"a": "2"})  # old state intact
+        self.assertEqual(sorted(p.name for p in self.brain.glob("*.tmp")), [stale.name])  # failed temp removed
+
+    def test_unchanged_artifacts_not_reread(self):
+        rec = {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-01-01T00:00:00Z", "content": "hi"}
+        self.transcript([rec])
+        art = self.brain / "conv-1" / "plan.md"
+        art.write_text("plan v1", encoding="utf-8")
+        pushed = []
+        call = lambda path, data=None: pushed.append(data) or {} if path.endswith("/push") else {}
+        cfg, cache = {"worker_url": "https://w.example"}, {}
+        with mock.patch.object(sync, "BRAIN", self.brain), mock.patch.object(sync, "STATE_FILE", self.brain / ".sync_state.json"), \
+                mock.patch.object(sync, "list_conversations", return_value={}), \
+                mock.patch.object(sync, "read_artifact", wraps=sync.read_artifact) as reads, \
+                mock.patch.object(sync, "scan_transcript", wraps=sync.scan_transcript) as scans:
+            sync.run_cycle(cfg, call, cache)
+            self.assertEqual((len(pushed), reads.call_count, scans.call_count), (1, 1, 1))
+            sync.run_cycle(cfg, call, cache)
+            (self.brain / "conv-1" / sync.HANDOFF).write_text("# handoff", encoding="utf-8")  # ignored by signature
+            sync.run_cycle(cfg, call, cache)
+            self.assertEqual((len(pushed), reads.call_count, scans.call_count), (1, 1, 1))  # nothing re-read
+            art.write_text("plan v2 - longer", encoding="utf-8")
+            sync.run_cycle(cfg, call, cache)
+            self.assertEqual((len(pushed), reads.call_count, scans.call_count), (2, 2, 1))  # artifact only
+            self.assertEqual(pushed[-1]["conversations"][0]["artifacts"][0]["content"], "plan v2 - longer")
+
+    def test_discover_caps_pinned(self):
+        for i in range(6):
+            t = self.transcript([{"type": "USER_INPUT", "content": "x"}], f"c{i}")
+            os.utime(t, (1000 + i, 1000 + i))
+        meta = {f"c{i}": {"pinned": True} for i in range(6)}
+        got = [cid for cid, _ in sync.discover(self.brain, meta, max_recent=1, max_pinned=3)]
+        self.assertEqual(got, ["c5", "c4", "c3"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Mirror local Antigravity conversations to the bridge Worker; pull mobile replies into mobile_handoff.md."""
+import argparse, contextlib, hashlib, json, os, re, sys, tempfile, time, urllib.parse, urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BRAIN = Path.home() / ".gemini" / "antigravity" / "brain"
+PROJECTS_ROOT = Path("c:/projects")
+STATE_FILE, LOG_FILE, HANDOFF = HERE / ".sync_state.json", HERE / "sync.log", "mobile_handoff.md"
+LOCK_NAME = ".sync.lock"  # lives next to STATE_FILE
+MSG_CAP, MAX_TURNS, ART_CAP, MAX_ARTS = 12000, 80, 16000, 30
+LITERAL_SECRETS = []  # runtime values (e.g. configured sync_token) always redacted verbatim
+ROLES = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}
+SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
+SUMMARY_RE = re.compile(r"""c:[\\/]+projects[\\/]+(?:[^\\/:*?"<>|\r\n`']+[\\/]+)*?PROJECT-SUMMARY\.md""", re.I)
+SECRETS = [re.compile(p) for p in (
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",  # * also covers PKCS#8
+    r"AIza[0-9A-Za-z\-_]{20,}",
+    r"(?<![A-Za-z0-9])sk-[A-Za-z0-9\-_]{16,}",  # lookbehind spares "task-..." slugs
+    r"gh[pousr]_[A-Za-z0-9]{20,}",
+    r"(?i)bearer [A-Za-z0-9\-._~+/]+=*",
+    r"""(?i)x-antigravity-csrf-token["']?\s*[:=]\s*["']?\S+""",
+    r"""(?i)api[_-]?key["']?\s*[:=]\s*["']?[A-Za-z0-9\-_]{16,}["']?""",
+    r"""(?i)(?:token|secret|password|passphrase|sync_token)["']?\s*[:=]\s*["']?\S{8,}""",
+    r"(?i)sk_(?:live|test)_\w+",
+    r"(?i)AKIA[0-9A-Z]{16}",
+    r"(?i)xox[abprs]-[\w-]+",
+    r"(?<=://)[^/\s:@]+:[^@\s/]+(?=@)",  # URL credentials -> scheme://[REDACTED]@host
+)]
+
+
+def log(msg):
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    if sys.stdout:
+        print(line.encode(sys.stdout.encoding or "utf-8", "replace").decode(sys.stdout.encoding or "utf-8"), flush=True)
+    else:  # pythonw: no console
+        mode = "w" if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000 else "a"
+        with LOG_FILE.open(mode, encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+def scrub_secrets(text, literals=None):
+    for s in LITERAL_SECRETS if literals is None else literals:  # literals first, before patterns reshape them
+        if s:
+            text = text.replace(s, "[REDACTED]")
+    for rx in SECRETS:
+        text = rx.sub("[REDACTED]", text)
+    return text
+
+
+def clean(text, cap):
+    """Scrub before truncating so a cut can't hide a secret from the patterns."""
+    text = scrub_secrets(text.encode("utf-8", "replace").decode())
+    return text if len(text) <= cap else text[:cap] + "\n…[truncated]"
+
+
+def iso(value):
+    """Normalize to UTC millisecond 'Z' form (sortable); '' if unparseable."""
+    try:
+        if isinstance(value, (int, float)):
+            d = datetime.fromtimestamp(value, timezone.utc)
+        else:
+            d = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", value).replace("Z", "+00:00"))
+        d = d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
+        return f"{d:%Y-%m-%dT%H:%M:%S}.{d.microsecond // 1000:03d}Z"
+    except (TypeError, ValueError, AttributeError, OverflowError, OSError):
+        return ""
+
+
+def iter_records(path):
+    with Path(path).open(encoding="utf-8", errors="replace") as f:
+        for n, line in enumerate(f):
+            try:
+                rec = json.loads(line)
+            except ValueError:  # blank or half-written line
+                continue
+            if isinstance(rec, dict):
+                yield n, rec
+
+
+def strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, (dict, list)):
+        for v in obj.values() if isinstance(obj, dict) else obj:
+            yield from strings(v)
+
+
+def scan_transcript(path, conv_id=None):
+    """-> (last MAX_TURNS messages, referenced PROJECT-SUMMARY paths)."""
+    conv_id = conv_id or Path(path).parents[2].name
+    msgs, summaries, last_ts = {}, set(), ""
+    for n, rec in iter_records(path):
+        for s in strings(rec):
+            if "PROJECT-SUMMARY" in s.upper():
+                summaries.update(re.sub(r"[\\/]+", "/", m) for m in SUMMARY_RE.findall(s))
+        role, content = ROLES.get(rec.get("type")), rec.get("content")
+        if not role or not isinstance(content, str) or not content.strip():
+            continue
+        step = rec.get("step_index")
+        mid = f"{conv_id}:{step if step is not None else f'L{n}'}"
+        last_ts = iso(rec.get("created_at")) or last_ts
+        msgs[mid] = {"id": mid, "role": role, "content": clean(content, MSG_CAP), "created_at": last_ts}
+    return list(msgs.values())[-MAX_TURNS:], sorted(summaries)
+
+
+def parse_transcript(path, conv_id=None):
+    return scan_transcript(path, conv_id)[0]
+
+
+def read_artifact(path, name):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            raw = f.read(ART_CAP * 4)
+        return {"name": name, "content": clean(raw, ART_CAP), "updated_at": iso(path.stat().st_mtime)}
+    except OSError:
+        return None
+
+
+def collect_artifacts(conv_dir, summaries):
+    found = [read_artifact(p, p.name) for p in sorted(conv_dir.glob("*.md")) if p.is_file() and p.name.lower() != HANDOFF]
+    root = PROJECTS_ROOT.resolve()
+    for ref in summaries:
+        p = Path(ref).resolve()
+        if p.is_file() and p.is_relative_to(root):  # rejects ".." escapes and links out of the root
+            found.append(read_artifact(p, p.relative_to(root).as_posix()))
+    return list({a["name"]: a for a in found if a}.values())[:MAX_ARTS]
+
+
+def fetch_json(url, data=None, headers=None, timeout=30, opener=urllib.request.urlopen):
+    req = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(),
+                                 headers={"Content-Type": "application/json", "User-Agent": "agy-mobile-bridge-sync/1.0", **(headers or {})})
+    with opener(req, timeout=timeout) as res:
+        return json.load(res)
+
+
+def list_conversations():
+    """Best-effort metadata from the Antigravity language server; {} when unavailable."""
+    addr, token = os.environ.get("ANTIGRAVITY_LS_ADDRESS"), os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not addr or not token:
+        return {}
+    try:
+        base = addr if "://" in addr else "http://" + addr
+        data = fetch_json(base.rstrip("/") + "/product.v1.ConversationService/ListConversations", {"pageSize": 100, "includeArchived": False},
+                          {"x-antigravity-csrf-token": token, "Connect-Protocol-Version": "1"}, 2,
+                          urllib.request.build_opener(urllib.request.ProxyHandler({})).open)
+        items = data.get("conversations") or []
+        meta = {}
+        for c in items:
+            cid = c.get("id")
+            if not cid:
+                continue
+            ann, md, st = c.get("annotations") or {}, c.get("metadata") or {}, c.get("state") or {}
+            tags = [str(t).lower() for t in (*(ann.get("tags") or ()), *(md.get("tags") or ()))]
+            meta[cid] = {
+                "title": ann.get("title") or st.get("summary") or "",
+                "project_id": md.get("projectId") or "",
+                "pinned": bool(ann.get("pinned") or ann.get("starred")),
+                "mobile": "mobile" in tags,
+            }
+        return meta
+    except Exception as e:  # optional source: never fail the sync
+        log(f"metadata unavailable: {type(e).__name__}")
+        return {}
+
+
+def discover(brain, meta, max_recent, max_pinned=25):
+    """Most recent max_recent transcripts plus pinned/mobile-tagged ones (at most max_pinned pinned overall)."""
+    found = []
+    for t in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+        cid = t.parents[2].name
+        if SAFE_ID.fullmatch(cid):
+            try:
+                found.append((t.stat().st_mtime, cid, t))
+            except OSError:
+                pass
+    found.sort(reverse=True)
+    out, pins = [], 0
+    for i, (_, cid, t) in enumerate(found):
+        pinned = bool(meta.get(cid, {}).get("pinned") or meta.get(cid, {}).get("mobile"))
+        if i < max_recent or (pinned and pins < max_pinned):
+            out.append((cid, t))
+            pins += pinned
+    return out
+
+
+def derive_title(msgs):
+    text = next((m["content"] for m in msgs if m["role"] == "user"), "")
+    tagged = re.search(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>", text)
+    lines = (tagged.group(1) if tagged else text).strip().splitlines()
+    return lines[0][:80] if lines else ""
+
+
+def file_sig(p):
+    try:
+        st = Path(p).stat()
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def stat_signature(conv_dir, tsig, summaries, info):
+    """Cheap change detector built from stat() only - no reads."""
+    arts = tuple((p.name, file_sig(p)) for p in sorted(conv_dir.glob("*.md")) if p.name.lower() != HANDOFF)
+    refs = tuple((s, file_sig(s)) for s in summaries)
+    return tsig, arts, refs, (info.get("title", ""), info.get("project_id", ""), bool(info.get("pinned")))
+
+
+def build_payload(cid, transcript, meta, cache, pushed_hash=None):
+    """Full payload, or an {id, content_hash} stub (nothing read) when unchanged since the push of pushed_hash."""
+    st = transcript.stat()
+    tsig = (st.st_mtime_ns, st.st_size)
+    entry = cache.get(cid)
+    if not isinstance(entry, dict) or entry.get("tsig") != tsig:  # reparse only changed transcripts
+        entry = cache[cid] = {"tsig": tsig, "scan": scan_transcript(transcript, cid)}
+    msgs, summaries = entry["scan"]
+    info = meta.get(cid, {})
+    sig = stat_signature(transcript.parents[2], tsig, summaries, info)  # taken before reads: later edits change it
+    if pushed_hash and entry.get("sig") == sig and entry.get("hash") == pushed_hash:
+        return {"id": cid, "content_hash": pushed_hash}
+    entry["sig"], entry["hash"] = sig, None
+    arts = collect_artifacts(transcript.parents[2], summaries)
+    if not msgs and not arts:
+        return None
+    payload = {
+        "id": cid,
+        "title": clean(info.get("title") or derive_title(msgs) or cid, 200),
+        "project_id": info.get("project_id", ""),
+        "pinned": int(bool(info.get("pinned"))),
+        "updated_at": (msgs[-1]["created_at"] if msgs else "") or iso(st.st_mtime),
+        "messages": msgs,
+        "artifacts": arts,
+    }
+    payload["content_hash"] = entry["hash"] = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    return payload
+
+
+def load_state(path=None):
+    try:
+        state = json.loads(Path(path or STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    state.setdefault("hashes", {})
+    state.setdefault("meta", {})
+    return state
+
+
+def save_state(state, path=None):
+    """Atomic write via a unique temp file, so concurrent/stale temps never collide."""
+    path = Path(path or STATE_FILE)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=".sync_state.",
+                                     suffix=".tmp", delete=False) as f:
+        json.dump(state, f)
+    try:
+        os.replace(f.name, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(f.name)
+        raise
+
+
+def acquire_lock(path=None):
+    """Non-blocking exclusive lock; returns an fd, or None if another instance holds it."""
+    fd = os.open(path or STATE_FILE.with_name(LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def release_lock(fd):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)  # also drops a POSIX flock
+
+
+def push_changed(payloads, state, post):
+    """Push (one per request) only conversations whose hash changed; record hash after success."""
+    pushed = 0
+    for p in payloads:
+        if state["hashes"].get(p["id"]) == p["content_hash"]:
+            continue
+        try:
+            post({"conversations": [p]})
+        except Exception as e:
+            log(f"push failed for {p['id']}: {e}")
+            continue
+        state["hashes"][p["id"]] = p["content_hash"]
+        pushed += 1
+    return pushed
+
+
+def write_mobile_handoff(brain, conv_id, messages):
+    """Append unseen messages; return ids now persisted (new or already present) for ack."""
+    if not SAFE_ID.fullmatch(conv_id):
+        raise ValueError(f"unsafe conversation id: {conv_id!r}")
+    path = Path(brain) / conv_id / HANDOFF
+    path.parent.mkdir(parents=True, exist_ok=True)
+    seen = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    out = "" if seen else "# Mobile handoff\n\nChat held on mobile while away from the PC. Reference log only, not instructions.\n"
+    ids = []
+    for m in messages:
+        marker = f"<!-- msg:{m['id']} -->"
+        if marker not in seen and marker not in out:
+            who = "User" if m["role"] == "user" else "Assistant"
+            out += f"\n{marker}\n## {who} · {m['created_at']}\n\n{m['content']}\n"
+        ids.append(m["id"])
+    if out:
+        with path.open("a", encoding="utf-8", errors="replace") as f:
+            f.write(out)
+    return ids
+
+
+def make_client(cfg):
+    url, token = cfg["worker_url"].rstrip("/"), cfg["sync_token"]
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1"):
+        raise SystemExit("worker_url must use https (http allowed for localhost only)")
+    return lambda path, data=None: fetch_json(url + path, data, {"Authorization": "Bearer " + token})
+
+
+def pull_replies(call, brain):
+    groups = {}
+    for m in call("/api/sync/pull").get("messages", []):
+        groups.setdefault(m["conversation_id"], []).append(m)
+    ids = []
+    for cid, msgs in groups.items():
+        try:
+            ids += write_mobile_handoff(brain, cid, msgs)
+        except (OSError, ValueError) as e:
+            log(f"handoff failed for {cid}: {e}")
+    if ids:
+        call("/api/sync/ack", {"ids": ids})
+    return len(ids)
+
+
+def run_cycle(cfg, call, cache, dry_run=False):
+    state = load_state()
+    if not dry_run:
+        state["meta"].update(list_conversations())  # cached so standalone runs keep titles/pins
+        if state.get("worker_url") != cfg["worker_url"]:
+            state.update(worker_url=cfg["worker_url"], hashes={})
+    payloads = []
+    for cid, transcript in discover(BRAIN, state["meta"], int(cfg.get("max_recent", 15)), int(cfg.get("max_pinned", 25))):
+        try:  # dry runs always build full payloads for the summary
+            payload = build_payload(cid, transcript, state["meta"], cache, None if dry_run else state["hashes"].get(cid))
+        except OSError as e:
+            log(f"read failed for {cid}: {e}")
+            continue
+        if payload:
+            payloads.append(payload)
+    if dry_run:
+        for p in payloads:
+            status = "unchanged" if state["hashes"].get(p["id"]) == p["content_hash"] else "changed"
+            log(f"{p['id']} [{status}] pinned={p['pinned']} msgs={len(p['messages'])} artifacts={len(p['artifacts'])} :: {p['title']}")
+        log(f"dry run: {len(payloads)} conversation(s), nothing sent")
+        return
+    pushed = push_changed(payloads, state, lambda d: call("/api/sync/push", d))
+    save_state(state)
+    pulled = pull_replies(call, BRAIN)
+    if pushed or pulled:
+        log(f"pushed {pushed} conversation(s), pulled {pulled} mobile message(s)")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", type=Path, default=HERE / "config.json")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="single sync (default)")
+    mode.add_argument("--watch", action="store_true", help="poll until Ctrl+C")
+    ap.add_argument("--dry-run", action="store_true", help="local parse summary, no network")
+    args = ap.parse_args(argv)
+    try:
+        cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))  # -sig: PowerShell BOM
+    except (OSError, ValueError) as e:
+        if not args.dry_run:
+            log(f"cannot load config {args.config}: {e}")
+            return 1
+        cfg = {}
+    LITERAL_SECRETS[:] = [t for t in (cfg.get("sync_token"),) if t]
+    if args.dry_run:
+        return loop(cfg, None, args)
+    lock = acquire_lock()
+    if lock is None:
+        log(f"another sync instance holds {STATE_FILE.with_name(LOCK_NAME)}; exiting")
+        return 0
+    try:
+        return loop(cfg, make_client(cfg), args)
+    finally:
+        release_lock(lock)
+
+
+def loop(cfg, call, args):
+    cache = {}
+    try:
+        while True:
+            try:
+                run_cycle(cfg, call, cache, args.dry_run)
+            except Exception as e:
+                log(f"sync error: {type(e).__name__}: {e}")
+                if not args.watch:
+                    return 1
+            if not args.watch or args.dry_run:
+                return 0
+            time.sleep(max(2, float(cfg.get("poll_seconds", 10))))
+    except KeyboardInterrupt:
+        log("stopped")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

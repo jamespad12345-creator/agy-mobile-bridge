@@ -1,0 +1,1 @@
+{ "worker_url": "https://agy-mobile-bridge.<your-subdomain>.workers.dev", "sync_token": "REPLACE_WITH_SYNC_TOKEN", "max_recent": 15, "poll_seconds": 10 }
