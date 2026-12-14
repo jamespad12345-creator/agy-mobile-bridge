@@ -45,7 +45,8 @@ Open the Worker URL on the phone, sign in, and use "Add to Home screen".
 | Command | Effect |
 |---|---|
 | `py sync/sync.py --watch` | Sync every `poll_seconds` until Ctrl+C |
-| `setup\install-startup.ps1` | Run the watcher hidden at logon |
+| `py sync/sync.py --watch --when-open` | Sync changes every `poll_seconds` (default 5) while Antigravity/CLI is open; check for it every `idle_seconds` (default 60) otherwise |
+| `setup\install-startup.ps1` | Run the `--when-open` watcher hidden at logon |
 | `setup\uninstall-startup.ps1` | Remove that task |
 | `py -m unittest discover -s sync` | Run tests |
 
@@ -54,6 +55,8 @@ If PowerShell blocks the scripts: `powershell -ExecutionPolicy Bypass -File setu
 **Handoff:** back at the PC, tell the Antigravity agent to read `mobile_handoff.md` in that conversation's folder. It is not inserted into the Antigravity chat history.
 
 ## Notes
+
+- **Live sync:** the PC watcher pulls mobile replies every 60 s while Antigravity is open, and every 3 h while it is closed. It holds the sync lock, so a manual `--once` exits without syncing; restart the task after editing `config.json`. The phone app refreshes the open conversation every 5 s while visible.
 
 - **Privacy:** conversation text and `.md` artifacts are stored in your D1 database, and chat context is sent to the Gemini API. Secret scrubbing is pattern-based and best-effort; review `--dry-run` output and do not rely on it for sensitive projects.
 - **Passphrase:** there is no login rate limit and it also signs session cookies, so use a long random value. Changing it logs out all devices.

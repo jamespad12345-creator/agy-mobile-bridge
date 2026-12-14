@@ -1,4 +1,4 @@
-import json, os, sys, tempfile, unittest
+import argparse, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -277,6 +277,104 @@ class SyncTest(unittest.TestCase):
         got = {cid for cid, _ in sync.discover(self.brain, meta, max_recent=0, prune=prune)}
         self.assertEqual(prune, ["plain-sub"])
         self.assertEqual(got, {"pinned-sub", "mobile-sub"})  # kept via pinned slots
+
+    def watch(self, states, on_sleep=lambda n: None, **patches):
+        """Run --watch --when-open for len(states) ticks on a fake clock; returns the sleep durations."""
+        clock, sleeps = [0.0], []
+
+        def sleep(secs):
+            sleeps.append(secs)
+            clock[0] += secs
+            on_sleep(len(sleeps))
+            if len(sleeps) == len(states):
+                raise KeyboardInterrupt
+
+        args = argparse.Namespace(watch=True, when_open=True, dry_run=False)
+        with mock.patch.multiple(sync, is_antigravity_running=mock.Mock(side_effect=states), BRAIN=self.brain,
+                                 log=mock.DEFAULT, **patches), \
+                mock.patch.object(sync.time, "sleep", sleep), \
+                mock.patch.object(sync.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(sync.loop({}, None, args), 0)
+        return sleeps
+
+    def test_when_open_final_sync_on_close(self):
+        cycle, pull = mock.Mock(return_value=True), mock.Mock()
+        sleeps = self.watch([True, True, False, False], run_cycle=cycle, pull_replies=pull)
+        self.assertEqual(sleeps, [5, 5, 60, 60])
+        self.assertEqual(cycle.call_count, 2)  # startup + open -> closed
+        pull.assert_not_called()
+
+    def test_when_open_closed_is_idle(self):
+        cycle, pull, sig = mock.Mock(return_value=True), mock.Mock(), mock.Mock(return_value={})
+        sleeps = self.watch([False] * 10, run_cycle=cycle, pull_replies=pull, local_signature=sig)
+        self.assertEqual(sleeps, [60] * 10)
+        self.assertEqual((cycle.call_count, sig.call_count, pull.call_count), (1, 2, 0))  # startup only
+
+    def test_when_open_syncs_on_change_and_pulls_every_minute(self):
+        path = self.transcript([{"type": "USER_INPUT", "content": "hi"}])
+
+        def on_sleep(n):
+            if n == 2:
+                (self.brain / "conv-1" / sync.HANDOFF).write_text("x", encoding="utf-8")  # ignored
+            if n == 4:
+                path.write_text("changed transcript", encoding="utf-8")
+
+        cycle, pull = mock.Mock(return_value=True), mock.Mock()
+        # 30 ticks of 5 s: syncs at t=0 and t=20; pulls at t=80 and t=140.
+        self.watch([True] * 30, on_sleep, run_cycle=cycle, pull_replies=pull)
+        self.assertEqual((cycle.call_count, pull.call_count), (2, 2))
+
+    def test_when_open_failed_sync_retries_each_minute(self):
+        cycle = mock.Mock(side_effect=OSError("offline"))
+        self.watch([True] * 25, run_cycle=cycle, pull_replies=mock.Mock())
+        self.assertEqual(cycle.call_count, 3)  # t=0, 60, 120 - not every tick
+
+    def test_run_cycle_read_error_returns_false(self):
+        self.transcript([{"step_index": 0, "type": "USER_INPUT", "content": "hi"}])
+        call, cache = mock.Mock(return_value={}), {}
+        with mock.patch.multiple(sync, BRAIN=self.brain, STATE_FILE=self.brain / ".sync_state.json", log=mock.DEFAULT,
+                                 list_conversations=mock.Mock(return_value={}),
+                                 build_payload=mock.Mock(side_effect=OSError("locked"))):
+            self.assertIs(sync.run_cycle({"worker_url": "https://w.example"}, call, cache), False)
+        self.assertTrue(cache[":read_err"])
+        self.assertNotIn("/api/sync/push", [c.args[0] for c in call.call_args_list])  # nothing pushed or recorded
+
+    def test_when_open_read_error_retries_next_tick(self):
+        def cycle(cfg, call, cache):
+            if cycle.calls == 0:
+                cache[":read_err"] = True
+            cycle.calls += 1
+            return cycle.calls > 1
+        cycle.calls = 0
+        self.watch([True] * 5, run_cycle=cycle, pull_replies=mock.Mock(), local_signature=mock.Mock(return_value={"a": 1}))
+        self.assertEqual(cycle.calls, 2)  # t=0 read failed -> retried at t=5, not after a minute
+
+    def test_when_open_debounces_streaming(self):
+        v, synced = [0], []
+
+        def on_sleep(n):
+            if n <= 4:
+                v[0] = n  # changes on ticks t=5..20, then quiet
+
+        cycle = mock.Mock(side_effect=lambda *a: synced.append(v[0]) or True)
+        self.watch([True] * 10, on_sleep, run_cycle=cycle, pull_replies=mock.Mock(),
+                   local_signature=lambda *a: {"v": v[0]})
+        self.assertEqual(synced, [0, 3, 4])  # startup, t=15 (BURST_SECS cap), t=25 (quiet for a tick)
+
+    def test_when_open_requires_watch(self):
+        with mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+            sync.main(["--when-open"])
+
+    def test_is_antigravity_running_spawns_nothing(self):
+        with mock.patch.object(subprocess, "Popen") as popen, mock.patch.object(os, "system") as system:
+            self.assertIsInstance(sync.is_antigravity_running(), bool)
+            if os.name == "nt":
+                me = frozenset(Path(p).name.lower() for p in (sys.executable, sys._base_executable))
+                for names, expected in ((me, True), (frozenset({"no-such-process.exe"}), False)):
+                    with mock.patch.object(sync, "AGY_PROCESSES", names):
+                        self.assertIs(sync.is_antigravity_running(), expected)
+        popen.assert_not_called()
+        system.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mirror local Antigravity conversations to the bridge Worker; pull mobile replies into mobile_handoff.md."""
-import argparse, contextlib, hashlib, json, os, re, sys, tempfile, time, urllib.parse, urllib.request
+import argparse, contextlib, functools, hashlib, json, os, re, sys, tempfile, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,6 +14,10 @@ CHECKPOINT_CAP = 32000
 FULL_TRANSCRIPT = "transcript_full.jsonl"  # sibling of transcript.jsonl with untruncated fields
 FMT = 3 # message format version: hashed into payloads, so bumping it re-pushes everything
 ACTIVE_SECS, PRUNE_BATCH = 60, 500
+AGY_PROCESSES = frozenset({"antigravity.exe", "agy.exe", "gemini.exe"})
+# --when-open: pull interval (also the retry interval), periodic sync, and retries of a failed sync once closed.
+PULL_SECS, PERIODIC_SECS, CLOSED_RETRIES = 60, 3 * 3600, 5
+BURST_SECS = 15  # while a conversation keeps changing, push at most this often
 REQUEST_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>")
 # Wrapper blocks: SKILL or ALL_CAPS_WITH_UNDERSCORES, so ordinary XML/HTML typed by the user survives.
 WRAPPER_RE = re.compile(r"<(SKILL|[A-Z]+(?:_[A-Z]+)+)(?:\s[^>]*)?>[\s\S]*?</\1>")
@@ -444,7 +448,102 @@ def pull_replies(call, brain):
     return len(ids)
 
 
+@functools.lru_cache(maxsize=None)
+def toolhelp():
+    """kernel32 process-snapshot bindings, built once (ctypes types created per call would accumulate)."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):  # PROCESSENTRY32W
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", w.DWORD), ("cntThreads", w.DWORD),
+                    ("th32ParentProcessID", w.DWORD), ("pcPriClassBase", w.LONG), ("dwFlags", w.DWORD),
+                    ("szExeFile", w.WCHAR * 260)]
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateToolhelp32Snapshot.argtypes, k32.CreateToolhelp32Snapshot.restype = (w.DWORD, w.DWORD), w.HANDLE
+    for fn in (k32.Process32FirstW, k32.Process32NextW):
+        fn.argtypes, fn.restype = (w.HANDLE, ctypes.POINTER(Entry)), w.BOOL
+    k32.CloseHandle.argtypes = (w.HANDLE,)
+    return k32, Entry
+
+
+def is_antigravity_running():
+    """True if an Antigravity/CLI process exists, or if that can't be determined (non-Windows, API failure)."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    k32, Entry = toolhelp()
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if snap == ctypes.c_void_p(-1).value:  # INVALID_HANDLE_VALUE
+        return True
+    try:
+        entry = Entry(dwSize=ctypes.sizeof(Entry))
+        more = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while more:
+            if entry.szExeFile.lower() in AGY_PROCESSES:
+                return True
+            more = k32.Process32NextW(snap, ctypes.byref(entry))
+        return False
+    finally:
+        k32.CloseHandle(snap)
+
+
+def local_signature(brain, cache):
+    """stat()-only snapshot: every transcript, plus artifacts/summaries of the conversations already parsed."""
+    sigs = {}
+    for t in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+        cid = t.parents[2].name
+        sigs[cid] = file_sig(t)
+        entry = cache.get(cid)
+        if isinstance(entry, dict) and "scan" in entry:
+            full = file_sig(t.with_name(FULL_TRANSCRIPT))
+            sigs[cid, "files"] = stat_signature(t.parents[2], full, entry["scan"][1], {})
+    return sigs
+
+
+def watch_when_open(cfg, call, cache):
+    """Sync on local changes while Antigravity is open; while closed, only check for the process."""
+    poll = max(2.0, float(cfg.get("poll_seconds", 5)))
+    idle = max(poll, float(cfg.get("idle_seconds", 60)))
+    base, seen, was_open, failures = {}, None, False, 0
+    last_net = last_full = float("-inf")  # so the first tick syncs, open or not
+    while True:
+        is_open = is_antigravity_running()
+        try:
+            now = time.monotonic()
+            closing = was_open and not is_open
+            if closing:
+                failures = 0  # the final sync gets its own retries
+            due = now - last_net >= PULL_SECS
+            full = (closing or now - last_full >= PERIODIC_SECS
+                    or (failures and due and (is_open or failures <= CLOSED_RETRIES)))
+            if is_open or full:
+                sig = local_signature(BRAIN, cache)
+                # Mid-stream debounce: push once quiet for a tick, or at most every BURST_SECS while still changing.
+                settled = sig == seen or now - last_full >= BURST_SECS
+                seen = sig
+                if full or (sig != base and settled):
+                    last_net = last_full = now
+                    prev, base = base, sig  # set first: a failing sync is retried every PULL_SECS, not every tick
+                    failures += 1
+                    if run_cycle(cfg, call, cache):
+                        failures = 0
+                    if cache.pop(":read_err", False):
+                        base = prev  # a conversation couldn't be read: keep the old base so the next tick retries
+                    else:  # keys known before the sync keep their old value, so edits made during it are seen next tick
+                        base = {**local_signature(BRAIN, cache), **sig}
+                elif due:
+                    last_net = now
+                    pull_replies(call, BRAIN)
+        except Exception as e:
+            log(f"sync error: {type(e).__name__}: {e}")
+        was_open = is_open
+        time.sleep(poll if is_open else idle)
+
+
 def run_cycle(cfg, call, cache, dry_run=False):
+    """One full sync. Returns False if any push failed."""
     state = load_state()
     for info in state["meta"].values():
         info.pop("running", None)  # a cached run state is stale; only trust a fresh listing
@@ -452,13 +551,14 @@ def run_cycle(cfg, call, cache, dry_run=False):
         state["meta"].update(list_conversations())  # cached so standalone runs keep titles/pins
         if state.get("worker_url") != cfg["worker_url"]:
             state.update(worker_url=cfg["worker_url"], hashes={})
-    payloads, prune = [], []
+    payloads, prune, read_err = [], [], False
     for cid, transcript in discover(BRAIN, state["meta"], int(cfg.get("max_recent", 15)), int(cfg.get("max_pinned", 25)),
                                     cache, prune):
         try:  # dry runs always build full payloads for the summary
             payload = build_payload(cid, transcript, state["meta"], cache, None if dry_run else state["hashes"].get(cid))
-        except OSError as e:
+        except OSError as e:  # e.g. file locked mid-write: report failure so the change is retried, never dropped
             log(f"read failed for {cid}: {e}")
+            read_err = True
             continue
         if payload:
             payloads.append(payload)
@@ -477,6 +577,10 @@ def run_cycle(cfg, call, cache, dry_run=False):
         save_state(state)
     if pushed or pulled or pruned:
         log(f"pushed {pushed} conversation(s), pulled {pulled} mobile message(s), pruned {pruned} subagent(s)")
+    if read_err:
+        cache[":read_err"] = True  # tells watch_when_open to retry on the next tick
+        return False
+    return all(state["hashes"].get(p["id"]) == p["content_hash"] for p in payloads)
 
 
 def main(argv=None):
@@ -485,8 +589,12 @@ def main(argv=None):
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="single sync (default)")
     mode.add_argument("--watch", action="store_true", help="poll until Ctrl+C")
+    ap.add_argument("--when-open", action="store_true",
+                    help="with --watch: fast sync while Antigravity is running, near-idle otherwise")
     ap.add_argument("--dry-run", action="store_true", help="local parse summary, no network")
     args = ap.parse_args(argv)
+    if args.when_open and not args.watch:
+        ap.error("--when-open requires --watch")
     try:
         cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))  # -sig: PowerShell BOM
     except (OSError, ValueError) as e:
@@ -510,6 +618,8 @@ def main(argv=None):
 def loop(cfg, call, args):
     cache = {}
     try:
+        if args.when_open and not args.dry_run:
+            watch_when_open(cfg, call, cache)  # runs until interrupted
         while True:
             try:
                 run_cycle(cfg, call, cache, args.dry_run)

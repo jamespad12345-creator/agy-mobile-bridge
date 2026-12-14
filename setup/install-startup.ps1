@@ -1,4 +1,5 @@
-# Registers one-shot sync at logon and every 3 hours (no persistent background process).
+# Registers a hidden watcher at logon: fast sync while Antigravity/CLI is open, near-idle otherwise.
+# The 3-hourly trigger only restarts the watcher if it has exited (MultipleInstances IgnoreNew).
 $ErrorActionPreference = 'Stop'
 $name = 'AgyMobileBridgeSync'
 $dir = (Resolve-Path (Join-Path $PSScriptRoot '..\sync')).Path
@@ -7,10 +8,10 @@ if (-not (Test-Path (Join-Path $dir 'config.json'))) { throw "Create $dir\config
 
 $pyw = Get-Command pyw.exe -ErrorAction SilentlyContinue
 if ($pyw) {
-    $action = New-ScheduledTaskAction -Execute $pyw.Source -Argument "`"$script`" --once" -WorkingDirectory $dir
+    $action = New-ScheduledTaskAction -Execute $pyw.Source -Argument "`"$script`" --watch --when-open" -WorkingDirectory $dir
 } else {
     $py = (Get-Command py.exe).Source
-    $cmd = "& '$($py -replace "'", "''")' '$($script -replace "'", "''")' --once"
+    $cmd = "& '$($py -replace "'", "''")' '$($script -replace "'", "''")' --watch --when-open"
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -Command `"$cmd`"" -WorkingDirectory $dir
 }
 
@@ -20,11 +21,11 @@ $triggers = @(
     (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Hours 3))
 )
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-# Priority 7 = BELOW_NORMAL; 5-minute cap prevents any hung run.
-$settings = New-ScheduledTaskSettingsSet -Priority 7 -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew `
+# Priority 7 = BELOW_NORMAL; zero time limit because the watcher is long-running.
+$settings = New-ScheduledTaskSettingsSet -Priority 7 -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
 
 Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
 Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $name
-Write-Host "Registered '$name' (at logon + every 3h, one-shot). Log: $dir\sync.log"
+Write-Host "Registered '$name' (watcher at logon, syncs while Antigravity is open). Log: $dir\sync.log"

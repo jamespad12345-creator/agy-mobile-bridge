@@ -71,19 +71,26 @@ async function push(env, data) {
     const now = new Date().toISOString();
     const msgs = (c.messages || []).filter(m => m?.id && m.content).map(m => ({ id: m.id, role: pcRole(m.role), content: m.content, created_at: m.created_at || now }));
     const arts = (c.artifacts || []).filter(a => a?.name).map(a => ({ name: a.name, content: a.content || '', updated_at: a.updated_at || now }));
-    // Upsert, never REPLACE: REPLACE would cascade-delete mobile messages.
+    // Incremental: unchanged rows cost no writes. Upsert, never REPLACE: REPLACE would cascade-delete mobile messages.
+    // Stale deletes run first and only hit rows missing from this push (0 rows when the conversation just grew).
     await db.batch([
       db.prepare(`INSERT INTO conversations(id,title,project_id,pinned,updated_at,content_hash) VALUES(?1,?2,?3,?4,?5,?6)
         ON CONFLICT(id) DO UPDATE SET title=excluded.title, project_id=excluded.project_id, pinned=excluded.pinned,
         updated_at=MAX(conversations.updated_at, excluded.updated_at), content_hash=excluded.content_hash`)
         .bind(c.id, c.title || 'Untitled', c.project_id || '', c.pinned ? 1 : 0, c.updated_at || now, c.content_hash || ''),
-      db.prepare(`DELETE FROM messages WHERE conversation_id=?1 AND source='pc'`).bind(c.id),
+      db.prepare(`DELETE FROM messages WHERE conversation_id=?1 AND source='pc' AND id NOT IN (SELECT value FROM json_each(?2))`)
+        .bind(c.id, JSON.stringify(msgs.map(m => m.id))),
       ...chunks(msgs).map(j => db.prepare(`INSERT INTO messages(id,conversation_id,role,content,source,synced_to_pc,created_at)
         SELECT json_extract(value,'$.id'), ?1, json_extract(value,'$.role'), json_extract(value,'$.content'), 'pc', 1, json_extract(value,'$.created_at')
-        FROM json_each(?2) WHERE true ON CONFLICT(id) DO NOTHING`).bind(c.id, j)),
-      db.prepare(`DELETE FROM artifacts WHERE conversation_id=?1`).bind(c.id),
-      ...chunks(arts).map(j => db.prepare(`INSERT OR REPLACE INTO artifacts(conversation_id,name,content,updated_at)
-        SELECT ?1, json_extract(value,'$.name'), json_extract(value,'$.content'), json_extract(value,'$.updated_at') FROM json_each(?2)`).bind(c.id, j)),
+        FROM json_each(?2) WHERE true ON CONFLICT(id) DO UPDATE SET role=excluded.role, content=excluded.content, created_at=excluded.created_at
+        WHERE messages.source='pc' AND messages.conversation_id=excluded.conversation_id AND (messages.role IS NOT excluded.role
+          OR messages.content IS NOT excluded.content OR messages.created_at IS NOT excluded.created_at)`).bind(c.id, j)),
+      db.prepare(`DELETE FROM artifacts WHERE conversation_id=?1 AND name NOT IN (SELECT value FROM json_each(?2))`)
+        .bind(c.id, JSON.stringify(arts.map(a => a.name))),
+      ...chunks(arts).map(j => db.prepare(`INSERT INTO artifacts(conversation_id,name,content,updated_at)
+        SELECT ?1, json_extract(value,'$.name'), json_extract(value,'$.content'), json_extract(value,'$.updated_at') FROM json_each(?2) WHERE true
+        ON CONFLICT(conversation_id,name) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at
+        WHERE artifacts.content IS NOT excluded.content OR artifacts.updated_at IS NOT excluded.updated_at`).bind(c.id, j)),
     ]);
     count++;
   }
@@ -604,17 +611,31 @@ const grow = () => {
   if (t.value) t.style.height = Math.min(t.scrollHeight + 2, 120) + 'px';
 };
 
+// shown: stamp of what is on screen, so the live poll only touches the DOM when it changes. It covers the
+// conversation time, message count, the last message (id + length, for in-place edits) and artifact names/times.
+let shown = '', shownArts = '';
+const stamp = data => {
+  const m = data.messages, last = m[m.length - 1];
+  return [data.conversation.updated_at, m.length, last ? last.id + '/' + (last.content || '').length : '',
+    data.artifacts.map(a => a.name + '@' + a.updated_at).join('|')].join(':');
+};
+function render(data) {
+  $('title').textContent = data.conversation.title;
+  $('msgs').innerHTML = data.messages.map(bubble).join('');
+  const arts = data.artifacts.map(a => '<details><summary>' + esc(a.name) + '</summary><div>' + md(a.content) + '</div></details>').join('');
+  if (arts !== shownArts) $('artList').innerHTML = shownArts = arts; // unchanged: keep expanded sections open
+  $('artBtn').hidden = !data.artifacts.length;
+  $('composer').hidden = false;
+  shown = stamp(data);
+}
+
 async function openConv(id) {
   if (current !== id) { $('msgs').innerHTML = ''; $('artBtn').hidden = true; $('composer').hidden = true; $('title').textContent = 'Loading...'; }
   current = id;
   document.body.classList.remove('open');
   const data = await api('/api/conversations/' + encodeURIComponent(id));
   if (current !== id) return;
-  $('title').textContent = data.conversation.title;
-  $('msgs').innerHTML = data.messages.map(bubble).join('');
-  $('artList').innerHTML = data.artifacts.map(a => '<details><summary>' + esc(a.name) + '</summary><div>' + md(a.content) + '</div></details>').join('');
-  $('artBtn').hidden = !data.artifacts.length;
-  $('composer').hidden = false;
+  render(data);
   document.querySelectorAll('#list li').forEach(li => li.classList.toggle('on', li.dataset.id === id));
   grow();
   bottom();
@@ -701,6 +722,24 @@ async function replyState(url, rid) {
 }
 let wake = () => {};
 const nap = ms => new Promise(r => { wake = r; setTimeout(r, ms); });
+// Live sync: only while the app is visible, signed in, on a conversation and not sending.
+let polling = false;
+const canPoll = id => !!id && current === id && !document.hidden && !$('app').hidden && !busy;
+async function livePoll() {
+  const id = current;
+  if (polling || !canPoll(id)) return;
+  polling = true;
+  try {
+    const data = await api('/api/conversations/' + encodeURIComponent(id), null, 10000);
+    if (canPoll(id) && stamp(data) !== shown) {
+      const box = $('msgs'), top = box.scrollTop, follow = box.scrollHeight - top - box.clientHeight < 80;
+      render(data);
+      if (follow) bottom(); else box.scrollTop = top;
+    }
+  } catch (e) {} // transient; the next tick retries
+  finally { polling = false; }
+}
+setInterval(livePoll, 5000);
 window.onhashchange = route;
 // Returning to the app: wake a pending send to re-check right away, otherwise refresh.
 document.onvisibilitychange = () => { if (document.hidden || $('app').hidden) return; if (busy) wake(); else $('refresh').onclick(); };
