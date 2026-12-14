@@ -3,6 +3,9 @@ node_modules/
 .dev.vars
 sync/config.json
 sync/.sync_state.json
+sync/.passphrase.txt
+sync/.sync.lock
+sync/sync.log
 sync/.sync_state.tmp
 sync/sync.log
 __pycache__/

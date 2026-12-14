@@ -3,7 +3,7 @@
   "main": "src/index.js",
   "compatibility_date": "2026-01-01",
   "d1_databases": [
-    { "binding": "DB", "database_name": "agy-mobile-bridge", "database_id": "REPLACE_WITH_D1_ID" }
+    { "binding": "DB", "database_name": "agy-mobile-bridge", "database_id": "d88a941e-9fe5-4d1e-80fe-c960be55bfdb" }
   ],
   "vars": { "GEMINI_FLASH_MODEL": "gemini-2.5-flash", "GEMINI_PRO_MODEL": "gemini-2.5-pro" }
 }
