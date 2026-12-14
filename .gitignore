@@ -11,3 +11,7 @@ relay/config.json
 relay/.relay.lock
 relay/relay.log
 __pycache__/
+tray/AgyRemoteTray.exe
+AgyBridgeSetup.exe
+sync/config.json.tmp
+tray/agy-tray.ico

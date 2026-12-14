@@ -125,15 +125,76 @@ const relayModels = list => (Array.isArray(list) ? list : [])
   .filter(m => typeof m?.id === 'string' && SAFE_MODEL.test(m.id) && !m.id.startsWith('-')).slice(0, 64)
   .map(m => ({ id: m.id, name: typeof m.name === 'string' && m.name ? oneLine(m.name, 100) : m.id }));
 
-// null when the tables are missing, so an unmigrated database keeps working.
-async function loadRelayState(env) {
-  let row, models = [];
-  try { row = await env.DB.prepare("SELECT host, models_json, usage_text, last_seen FROM relay_state WHERE id='default'").first(); }
-  catch { return null; }
+// Per-relay health lives in relay_state rows '_health_cloud' / '_health_pc' (JSON in usage_text): no schema migration.
+const HEALTHY = { failures: 0, error: '', unhealthy: false };
+// Specific sign-in/quota signals only: bare 'token', 'limit' or 'auth' also appear in prompt/input errors.
+const AUTH_FAIL = /not signed in|sign(?:ed)?[\s-]?(?:in|out)|log(?:ged)?[\s-]?(?:in|out)|unauthenticated|unauthorized|quota exceeded|rate[\s-]?limit|\b(?:401|403|429)\b/i;
+// Errors caused by the request itself (prompt too long, bad model) say nothing about the relay's health.
+const INPUT_FAIL = /token limit|context[\s-]?(?:length|limit|too long)|max[\s-]?output|invalid model|unknown model|model not found|not offered/i;
+const parseHealth = row => {
+  try {
+    const h = JSON.parse(row?.usage_text || '{}');
+    return { failures: Math.max(0, +h.failures || 0), error: typeof h.error === 'string' ? h.error : '', unhealthy: h.unhealthy === true };
+  } catch { return { ...HEALTHY }; }
+};
+// Unhealthy states upsert; healthy ones only update an existing, different row, so a healthy relay adds no writes.
+const healthStmt = (env, role, h, now) => {
+  const id = '_health_' + role, v = JSON.stringify({ failures: h.failures || 0, error: h.error || '', unhealthy: Boolean(h.unhealthy) });
+  return h.unhealthy || h.failures
+    ? env.DB.prepare(`INSERT INTO relay_state(id,host,models_json,usage_text,last_seen) VALUES(?1,'','[]',?2,?3) ON CONFLICT(id)
+      DO UPDATE SET usage_text=excluded.usage_text, last_seen=excluded.last_seen WHERE relay_state.usage_text IS NOT excluded.usage_text`).bind(id, v, now)
+    : env.DB.prepare('UPDATE relay_state SET usage_text=?2, last_seen=?3 WHERE id=?1 AND usage_text IS NOT ?2').bind(id, v, now);
+};
+
+const relayView = (row, healthRow) => {
+  let models = [];
   try { models = relayModels(JSON.parse(row?.models_json || '[]')); } catch {}
+  const h = parseHealth(healthRow);
   return {
     configured: Boolean(row?.last_seen), online: Boolean(row?.last_seen) && Date.now() - Date.parse(row.last_seen) < RELAY_ONLINE_MS,
-    host: row?.host || '', lastSeen: row?.last_seen || '', usage: row?.usage_text || '', models,
+    host: row?.host || '', lastSeen: row?.last_seen || '', usage: row?.usage_text || '', models, healthy: !h.unhealthy, error: h.error,
+  };
+};
+
+// Cloud VM is primary ('default' is its pre-failover row), the PC is fallback unless the user chose 'never'.
+// An online but unhealthy relay (signed out, quota, repeated failures) is skipped while a healthy peer is online.
+// Missing tables read as "no relay", so an unmigrated database keeps working.
+async function loadRelayState(env) {
+  let rows = [];
+  try {
+    rows = (await env.DB.prepare(`SELECT id, host, models_json, usage_text, last_seen FROM relay_state
+      WHERE id IN ('cloud','default','pc','_pref_pc_fallback','_health_cloud','_health_pc')`).all()).results;
+  } catch {}
+  const by = Object.fromEntries(rows.map(r => [r.id, r]));
+  const cloud = relayView(by.cloud || by.default, by._health_cloud), pc = relayView(by.pc, by._health_pc);
+  const pcFallback = by._pref_pc_fallback?.host === 'never' ? 'never' : 'auto';
+  // Healthy relays are preferred; an unhealthy one stays usable while no healthy peer exists, so a single
+  // degraded relay keeps retrying instead of locking chat out until its health clears.
+  const pcCandidate = pc.online && pcFallback !== 'never' && pc.healthy;
+  const cloudCandidate = cloud.online && cloud.healthy;
+  const cloudUsable = cloud.online && (cloud.healthy || !pcCandidate);
+  const pcUsable = pc.online && pcFallback !== 'never' && (pc.healthy || !cloudCandidate);
+  const activeRole = cloudCandidate ? 'cloud' : pcCandidate ? 'pc' : cloudUsable ? 'cloud' : pcUsable ? 'pc' : null;
+  const shown = activeRole === 'pc' ? pc : cloud; // host/usage: active relay, else cloud
+  const why = r => ' (' + oneLine(r.error || 'unhealthy', 120) + ')';
+  const failing = cloud.online && !cloud.healthy ? 'Linux cloud relay is failing' + why(cloud) : '';
+  const pcWhy = pcFallback === 'never' ? 'PC fallback is set to Never'
+    : pc.online && !pc.healthy ? 'PC fallback is failing' + why(pc) : 'PC fallback is not connected';
+  let notice = null;
+  if (activeRole === 'cloud' && !cloud.healthy) {
+    notice = 'Linux cloud relay reported an error (' + oneLine(cloud.error || 'unhealthy', 120) + ') — retrying on Cloud (no healthy PC fallback)';
+  } else if (activeRole === 'pc') {
+    notice = (failing || (cloud.configured ? 'Linux cloud relay is offline' : 'Linux cloud relay not connected')) + ' — running on PC' + (pc.host ? ' (' + pc.host + ')' : '');
+  } else if (!activeRole) {
+    notice = !failing && pcFallback === 'never' ? 'Linux cloud relay is offline (PC fallback is set to Never)'
+      : failing || cloud.configured ? (failing || 'Linux cloud relay is offline') + ' and ' + pcWhy
+        : pc.online ? 'Linux cloud relay not connected and ' + pcWhy
+          : 'Antigravity Plan relay is offline — connect your Linux VM or PC relay';
+  }
+  return {
+    cloud, pc, pcFallback, cloudUsable, pcUsable, activeRole, notice, online: Boolean(activeRole), configured: cloud.configured || pc.configured,
+    host: shown.host, lastSeen: shown.lastSeen, usage: shown.usage,
+    models: activeRole || cloud.models.length ? shown.models : pc.models,
   };
 }
 
@@ -172,17 +233,35 @@ async function reapStaleRelayJobs(env, convId = null) {
 }
 
 async function relayPoll(env, data) {
+  const role = data.role === 'pc' ? 'pc' : 'cloud';
   const models = Array.isArray(data.models) ? JSON.stringify(relayModels(data.models)) : null;
   const usage = typeof data.usage === 'string' ? oneLine(data.usage, 1000) : null;
-  // Idle polls send {} and write nothing. Omitted fields keep their stored value.
+  // Idle polls send {} and write nothing. Omitted fields keep their stored value; health rides only on heartbeats.
   if (data.heartbeat === true || models !== null || usage !== null) {
-    await env.DB.prepare(`INSERT INTO relay_state(id,host,models_json,usage_text,last_seen)
-      VALUES('default',COALESCE(?1,''),COALESCE(?2,'[]'),COALESCE(?3,''),?4) ON CONFLICT(id) DO UPDATE SET
-      host=COALESCE(?1,relay_state.host), models_json=COALESCE(?2,relay_state.models_json), usage_text=COALESCE(?3,relay_state.usage_text), last_seen=?4`)
-      .bind(typeof data.host === 'string' ? oneLine(data.host, 80) : null, models, usage, new Date().toISOString()).run();
+    const now = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO relay_state(id,host,models_json,usage_text,last_seen)
+        VALUES(?5,COALESCE(?1,''),COALESCE(?2,'[]'),COALESCE(?3,''),?4) ON CONFLICT(id) DO UPDATE SET
+        host=COALESCE(?1,relay_state.host), models_json=COALESCE(?2,relay_state.models_json), usage_text=COALESCE(?3,relay_state.usage_text), last_seen=?4`)
+        .bind(typeof data.host === 'string' ? oneLine(data.host, 80) : null, models, usage, now, role),
+      ...(typeof data.healthy === 'boolean' ? [healthStmt(env, role, data.healthy ? HEALTHY
+        : { failures: 0, error: oneLine(data.health_error || 'Relay unhealthy', 200), unhealthy: true }, now)] : []),
+    ]);
   }
   await reapStaleRelayJobs(env);
-  const job = await env.DB.prepare("SELECT id, conversation_id, user_message_id, model, created_at FROM relay_jobs WHERE status='queued' ORDER BY created_at ASC LIMIT 1").first();
+  const { pcFallback, cloud, cloudUsable, pc } = await loadRelayState(env);
+  if (role === 'pc') {
+    if (pcFallback === 'never') return json({ job: null, standby: 'pc_disabled' });
+    if (cloudUsable) return json({ job: null, standby: 'cloud_online' });
+  } else if (!cloud.healthy && pc.online && pcFallback !== 'never' && pc.healthy) {
+    // A broken or signed-out cloud relay must not keep claiming (and failing) jobs a healthy PC can run.
+    return json({ job: null, standby: 'cloud_unhealthy' });
+  }
+  // Never claim a job for a model this relay does not offer (it would only fail it); another relay may run it.
+  const myModels = (role === 'pc' ? pc : cloud).models.map(m => m.id);
+  const pick = env.DB.prepare(`SELECT id, conversation_id, user_message_id, model, created_at FROM relay_jobs WHERE status='queued'${
+    myModels.length ? ' AND model IN (SELECT value FROM json_each(?1))' : ''} ORDER BY created_at ASC LIMIT 1`);
+  const job = await (myModels.length ? pick.bind(JSON.stringify(myModels)) : pick).first();
   // check: connectivity test (relay.py --check) that must not consume a job.
   if (!job || data.check === true) return json({ job: null });
   const now = new Date().toISOString();
@@ -194,7 +273,7 @@ async function relayPoll(env, data) {
     return json({ job: null });
   }
   // The relay cannot heartbeat while it runs a job, so a claim counts as being seen.
-  await env.DB.prepare("UPDATE relay_state SET last_seen=?1 WHERE id='default'").bind(now).run();
+  await env.DB.prepare('UPDATE relay_state SET last_seen=?1 WHERE id=?2').bind(now, role).run();
   const [artifacts, found] = await Promise.all([
     loadArtifacts(env, job.conversation_id),
     env.DB.prepare('SELECT id,role,content,source FROM messages WHERE conversation_id=?1 ORDER BY created_at ASC, rowid ASC').bind(job.conversation_id).all(),
@@ -207,6 +286,7 @@ async function relayPoll(env, data) {
 
 async function relayComplete(env, data) {
   if (typeof data.id !== 'string' || !data.id) return fail(400, 'id is required');
+  const role = data.role === 'pc' ? 'pc' : 'cloud';
   const job = await env.DB.prepare('SELECT * FROM relay_jobs WHERE id=?1').bind(data.id).first();
   if (!job) return fail(404, 'Job not found');
   if (job.status === 'done') return json({ ok: true, duplicate: true });
@@ -216,15 +296,23 @@ async function relayComplete(env, data) {
   if (job.status === 'failed' && !late) return json({ ok: true, duplicate: true });
   if (job.status !== 'claimed' && !late) return fail(409, 'Job is not claimed');
 
-  let content, synced = 0, nextStatus = 'done', errText = '';
+  let content, synced = 0, nextStatus = 'done', errText = '', health = HEALTHY;
   if (reply) {
     if (reply.length > RELAY_REPLY_CAP) reply = reply.slice(0, RELAY_REPLY_CAP) + '\n…[truncated]';
-    const safeMeta = oneLine(data.meta || 'Antigravity Plan · ' + job.model, 160);
+    const safeMeta = oneLine(data.meta || `Antigravity Plan (${role === 'pc' ? 'PC' : 'Cloud'}) · ${job.model}`, 160);
     content = `${reply}\n[[meta: ${safeMeta}]]`;
   } else {
     errText = String(data.error || 'Relay returned empty reply').replace(/\s+/g, ' ').slice(0, 300);
     content = `[Error: ${errText}]\n[[meta: Error]]`;
     synced = 1; nextStatus = 'failed';
+    // Two failures in a row, or one that looks like sign-in/quota trouble, mark the relay unhealthy (failover).
+    // Prompt/input errors leave health untouched.
+    const prev = parseHealth(await env.DB.prepare('SELECT usage_text FROM relay_state WHERE id=?1').bind('_health_' + role).first());
+    if (INPUT_FAIL.test(errText) && !AUTH_FAIL.test(errText)) health = prev;
+    else {
+      const failures = prev.failures + 1;
+      health = { failures, error: errText, unhealthy: failures >= 2 || AUTH_FAIL.test(errText) };
+    }
   }
   const now = new Date().toISOString();
   const from = reply ? "(status='claimed' OR (status='failed' AND error LIKE '%timed out%'))" : "status='claimed'";
@@ -238,7 +326,8 @@ async function relayComplete(env, data) {
       .bind('relay:' + job.id, job.conversation_id, content, synced, now, job.id, nextStatus),
     env.DB.prepare('UPDATE conversations SET updated_at=MAX(updated_at, ?2) WHERE id=?1').bind(job.conversation_id, now),
     ...(typeof data.usage === 'string' && data.usage.trim()
-      ? [env.DB.prepare("UPDATE relay_state SET usage_text=?1, last_seen=?2 WHERE id='default'").bind(oneLine(data.usage, 1000), now)] : []),
+      ? [env.DB.prepare('UPDATE relay_state SET usage_text=?1, last_seen=?2 WHERE id=?3').bind(oneLine(data.usage, 1000), now, role)] : []),
+    healthStmt(env, role, health, now),
   ]);
   return updated.meta.changes ? json({ ok: true, status: nextStatus, ...(late ? { late: true } : {}) }) : json({ ok: true, duplicate: true });
 }
@@ -333,8 +422,12 @@ async function apiModels(env, force) {
 
 async function discoverModels(env, force = false) {
   // Relay state is read live every time so online status and usage never sit behind the cache.
-  const [[gemini, claude], state] = await Promise.all([apiModels(env, force), loadRelayState(env)]);
-  const relay = state || { configured: false, online: false, host: '', lastSeen: '', usage: '', models: [] };
+  const [[gemini, claude], relay] = await Promise.all([apiModels(env, force), loadRelayState(env)]);
+  const { cloud, pc, pcFallback, cloudUsable, pcUsable, activeRole, notice } = relay;
+  const disabled = pcFallback === 'never';
+  const offReason = cloud.online && !cloud.healthy ? 'Relay failing' : disabled && pc.online ? 'PC fallback disabled' : 'Relay offline';
+  const health = r => ({ connected: r.online, healthy: r.healthy, error: r.error || '' });
+  const detail = r => ({ configured: r.configured, host: r.host, lastSeen: r.lastSeen, usage: r.usage });
   const usableClaude = claude.models.filter(m => m.available);
   const ofTier = tier => gemini.models.find(m => geminiTier(m.id) === tier)?.id;
   const bestFlash = ofTier(1) || ofTier(2) || null;
@@ -342,14 +435,16 @@ async function discoverModels(env, force = false) {
   const bestCritic = usableClaude.find(m => claudeTier(m.id) < 2)?.id || bestPro;
   const draftModel = bestFlash || bestPro;
   return {
-    models: [...relay.models.map(m => entry('relay', 'relay:' + m.id, m.name || m.id, relay.online ? null : 'Relay offline')), ...gemini.models, ...claude.models],
+    models: [...relay.models.map(m => entry('relay', 'relay:' + m.id, m.name || m.id, relay.online ? null : offReason)), ...gemini.models, ...claude.models],
     bestFlash, bestPro, bestCritic,
     orchestrator: { available: !!draftModel, draftModel, criticModel: bestCritic },
     providers: {
       gemini: gemini.status, anthropic: claude.status,
       relay: {
-        ok: relay.online, configured: relay.configured, host: relay.host, lastSeen: relay.lastSeen, usage: relay.usage,
-        count: relay.online ? relay.models.length : 0, error: relay.online ? null : (relay.configured ? 'Relay offline' : 'No relay connected yet'),
+        ok: relay.online, activeRole, pcFallback, ...detail(relay), count: relay.online ? relay.models.length : 0,
+        cloud: { ok: cloudUsable, ...health(cloud), ...detail(cloud), count: cloudUsable ? cloud.models.length : 0 },
+        pc: { ok: pcUsable, ...health(pc), disabled, ...detail(pc), count: pcUsable ? pc.models.length : 0 },
+        notice, error: activeRole ? null : notice,
       },
     },
   };
@@ -412,8 +507,20 @@ async function post(label, url, headers, payload, timeoutMs = GEN_TIMEOUT) {
   let res, out;
   try {
     res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs) });
-    out = await res.json();
+    out = await res.json().catch(e => { if (res.ok) throw e; return {}; }); // error bodies are parsed, even on 429
   } catch (e) { throw new Error(`${label} request failed: ${e.message}`); }
+  if (label === 'Gemini' && res.status === 429) {
+    // Gemini words per-minute limits as "quota ... plan and billing" too, so the deciding signals are a per-day
+    // QuotaFailure and the presence of RetryInfo (sent for short limits).
+    const msg = String(out.error?.message || ''), details = Array.isArray(out.error?.details) ? out.error.details : [];
+    const of = kind => details.filter(d => String(d?.['@type'] || '').includes(kind));
+    const retry = of('RetryInfo')[0]?.retryDelay, retryDelay = retry ? oneLine(retry, 20) : '';
+    const daily = /per.?day|daily/i.test(JSON.stringify(of('QuotaFailure')) + msg);
+    if (daily || (!retryDelay && /quota|billing|plan|exhausted/i.test(msg))) {
+      throw new Error('Gemini API quota exceeded (429). Switch to an Antigravity Plan (Relay) model or check your API billing.');
+    }
+    throw new Error('Gemini API rate limited (429)' + (retryDelay ? ' — retry in ' + retryDelay : '') + '. Wait a moment or switch to an Antigravity Plan (Relay) model.');
+  }
   if (!res.ok) throw new Error(`${label} ${res.status}: ${out.error?.message || 'request failed'}`);
   return out;
 }
@@ -470,7 +577,7 @@ async function chat(env, ctx, id, data) {
   let draftModel, criticModel;
   if (relaySlug) {
     const relay = await loadRelayState(env);
-    if (!relay?.online) return fail(503, 'Antigravity Plan relay is offline. Start relay.py on your cloud VM or pick a Gemini API model.');
+    if (!relay?.online) return fail(503, relay?.notice || 'Antigravity Plan relay is offline.');
     if (!relay.models.some(m => m.id === relaySlug)) return fail(400, relaySlug + ' is not offered by the connected relay. Refresh Models to pick an available model.');
   } else if (model === 'orchestrator') {
     const found = await discoverModels(env);
@@ -539,7 +646,8 @@ async function chat(env, ctx, id, data) {
 async function api(req, env, url, ctx) {
   const path = url.pathname, method = req.method;
 
-  if (path.startsWith('/api/relay/')) {
+  // pc-fallback is a user preference: cookie auth below, not the relay token.
+  if (path.startsWith('/api/relay/') && path !== '/api/relay/pc-fallback') {
     const secret = env.RELAY_TOKEN || env.SYNC_TOKEN;
     if (!secret || !(await safeEqual(req.headers.get('authorization') || '', 'Bearer ' + secret))) return fail(401, 'Unauthorized');
     if (path === '/api/relay/poll' && method === 'POST') return relayPoll(env, await body(req));
@@ -583,6 +691,13 @@ async function api(req, env, url, ctx) {
 async function authed(req, env, url, ctx) {
   const path = url.pathname, method = req.method;
   if (path === '/api/me' && method === 'GET') return json({ ok: true });
+  if (path === '/api/relay/pc-fallback' && method === 'POST') {
+    const { mode } = await body(req);
+    if (mode !== 'auto' && mode !== 'never') return fail(400, "mode must be 'auto' or 'never'");
+    await env.DB.prepare(`INSERT INTO relay_state(id,host,models_json,usage_text,last_seen) VALUES('_pref_pc_fallback',?1,'[]','','')
+      ON CONFLICT(id) DO UPDATE SET host=excluded.host`).bind(mode).run();
+    return json({ ok: true, mode });
+  }
   if (path === '/api/models' && method === 'GET') {
     const { models, orchestrator, providers, bestFlash, bestPro, bestCritic } = await discoverModels(env, url.searchParams.get('refresh') === '1');
     return json({ models, orchestrator, providers, bestFlash, bestPro, bestCritic });
@@ -668,29 +783,38 @@ details{padding:10px;border-bottom:1px solid #30363d;overflow-wrap:anywhere}summ
 .ckpt{flex-shrink:0;border:1px dashed #30363d;border-radius:8px;color:#8b949e;font-size:13px}.ckpt summary{font-weight:400;text-align:center}.ckpt div{margin-top:8px}
 .row{padding:8px 12px;border-bottom:1px solid #30363d;overflow-wrap:anywhere}.row small{display:block;color:#8b949e}
 .live{color:#3fb950}.down{color:#f85149}
+.hint{font-size:13px;color:#8b949e}
+.banner{display:flex;gap:8px;align-items:center;padding:6px 10px;font-size:13px;border-bottom:1px solid #30363d}
+.banner span{flex:1;min-width:0;overflow-wrap:anywhere}.banner button{flex-shrink:0;padding:4px 10px;color:#e6edf3}
+.banner.warn{background:#d2992226;color:#e3b341}.banner.down-bg{background:#f8514926;color:#ff7b72}.banner.info{background:#1f6feb26;color:#79c0ff}
+#pcFallback{width:100%}
 #menu,#scrim{display:none}
 @media(max-width:760px){
 #menu{display:block}
-aside{position:fixed;inset:0 auto 0 0;width:85%;z-index:2;transform:translateX(-100%);transition:transform .2s}
-.open aside{transform:none}.open #scrim{display:block;position:fixed;inset:0;background:#0009;z-index:1}}
+aside{position:fixed;inset:0 auto 0 0;width:min(300px,88vw);z-index:2;transform:translateX(-100%);visibility:hidden;transition:transform .2s,visibility .2s}
+.open aside{transform:none;visibility:visible}.open #scrim{display:block;position:fixed;inset:0;background:#0009;z-index:1}}
 </style></head><body>
 <div id="login" hidden><form id="loginForm"><h1>AGY Bridge</h1>
+<p class="hint">Enter your bridge passphrase (configured in Cloudflare Worker secrets).</p>
 <input type="text" name="username" value="agy-bridge" autocomplete="username" style="display:none" readonly>
 <input id="pass" name="password" type="password" placeholder="Passphrase" autocomplete="current-password" required>
 <button class="primary">Sign in</button><p id="loginErr" class="err"></p></form></div>
 <div id="app" hidden>
-<aside><header><h2>Conversations</h2><button id="refresh" title="Refresh">&#8635;</button><button id="logout">Logout</button></header><ul id="list"></ul></aside>
+<aside id="drawer"><header><h2>Conversations</h2><button id="refresh" title="Refresh">&#8635;</button><button id="logout">Logout</button></header><ul id="list"></ul></aside>
 <div id="scrim"></div>
 <main><header><button id="menu">&#9776;</button><h2 id="title">Select a conversation</h2><button id="artBtn" hidden>Artifacts</button><button id="modelsBtn" title="Model status">Models</button></header>
+<div id="planBanner" hidden></div>
 <div id="msgs"></div><div id="status" role="status"></div>
 <form id="composer" hidden><select id="modelSelect" aria-label="Model"></select>
 <textarea id="input" rows="1" maxlength="12000" placeholder="Message..."></textarea>
 <button id="send" class="primary">Send</button></form></main></div>
 <dialog id="arts"><header><h2>Artifacts</h2><button id="artClose">Close</button></header><div id="artList"></div></dialog>
-<dialog id="models"><header><h2>Models</h2><button id="modelsRefresh">Refresh</button><button id="modelsClose">Close</button></header><div id="modelList"></div></dialog>
+<dialog id="models"><header><h2>Models &amp; Relay</h2><button id="modelsRefresh">Refresh</button><button id="modelsClose">Close</button></header>
+<div class="row"><select id="pcFallback" aria-label="PC fallback"><option value="auto">PC Fallback: Auto (when Cloud VM fails)</option><option value="never">PC Fallback: Never</option></select><small id="pcNote" role="status"></small></div>
+<div id="modelList"></div></dialog>
 <script nonce="__NONCE__">
 const $ = id => document.getElementById(id);
-let current = null, busy = false, catalog = null;
+let current = null, busy = false, catalog = null, chosen = null, shownOptions = '', loadSeq = 0;
 const RELAY_WAIT = 340000; // server queue wait (90 s) + claim window (240 s) + buffer
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -725,43 +849,83 @@ function initSelect() {
   $('modelSelect').innerHTML = option(v, v === 'orchestrator' ? 'Orchestrator (Draft -> Critic)' : v.replace(/^relay:/, ''));
 }
 
+function renderBanner(kind, text) {
+  const box = $('planBanner');
+  box.hidden = !kind;
+  box.className = 'banner ' + kind;
+  box.innerHTML = kind ? '<span>' + esc(text) + '</span><button type="button" data-open-models>Models &amp; Relay</button>' : '';
+}
+
 function renderModels() {
-  const select = $('modelSelect'), wanted = savedModel() || select.value;
+  const select = $('modelSelect'), wanted = chosen || savedModel();
   const label = m => m.provider === 'relay' ? m.name || m.id.slice(6) : m.id;
   const group = (title, provider) => {
     const list = catalog.models.filter(m => m.provider === provider);
     return list.length ? '<optgroup label="' + title + '">' + list
       .map(m => option(m.id, label(m) + (m.available ? '' : ' (' + (m.reason || 'unavailable') + ')'), !m.available)).join('') + '</optgroup>' : '';
   };
-  select.innerHTML = option('orchestrator', 'Orchestrator (Draft -> Critic)', !catalog.orchestrator.available) +
+  let options = option('orchestrator', 'Orchestrator (Draft -> Critic)', !catalog.orchestrator.available) +
     group('Antigravity Plan (Relay)', 'relay') + group('Gemini', 'gemini') + group('Claude', 'anthropic');
-  const usable = v => Array.from(select.options).some(o => o.value === v && !o.disabled);
   // If the Gemini listing failed, keep the saved choice rather than silently switching.
-  if (wanted && !catalog.providers.gemini.ok && wanted.indexOf('gemini') === 0 && !usable(wanted)) select.insertAdjacentHTML('beforeend', option(wanted, wanted));
-  const pick = [wanted, 'orchestrator', catalog.bestFlash, catalog.bestPro].find(usable);
+  if (wanted && !catalog.providers.gemini.ok && wanted.indexOf('gemini') === 0 && !catalog.models.some(m => m.id === wanted)) options += option(wanted, wanted);
+  // Rewrite only on change, so the periodic refresh does not close an open picker.
+  if (options !== shownOptions) select.innerHTML = shownOptions = options;
+  const usable = v => Array.from(select.options).some(o => o.value === v && !o.disabled);
+  const firstRelay = catalog.models.find(m => m.provider === 'relay' && m.available)?.id || null;
+  const pick = [wanted, firstRelay, 'orchestrator', catalog.bestFlash, catalog.bestPro].find(usable);
   if (pick) select.value = pick;
+  else {
+    select.insertAdjacentHTML('afterbegin', '<option value="" selected>No models ready — tap Models for setup</option>');
+    select.value = '';
+    shownOptions = '';
+  }
+  $('send').disabled = busy || !pick;
 
+  const o = catalog.orchestrator, p = catalog.providers, r = p.relay;
   const live = catalog.models.filter(m => m.available).length;
-  $('modelsBtn').textContent = 'Models ' + live + '/' + catalog.models.length;
+  $('modelsBtn').innerHTML = (r.activeRole === 'cloud' ? '<span class="live">&#9679;</span> ' : '') + 'Models ' + live + '/' + catalog.models.length;
+  if (!live) renderBanner('down-bg', 'No model is ready. ' + (r.notice || 'Open Models & Relay to check setup.'));
+  else if (r.activeRole && r.notice) renderBanner('warn', r.notice);
+  else if (!r.ok) renderBanner('info', r.notice);
+  else renderBanner('');
+  $('pcFallback').value = r.pcFallback;
   const row = (ok, name, note) => '<div class="row"><span class="' + (ok ? 'live' : 'down') + '">&#9679;</span> ' + esc(name) +
     (note ? '<small>' + esc(note) + '</small>' : '') + '</div>';
-  const o = catalog.orchestrator, p = catalog.providers;
+  const relayRow = (name, x, state) => row(x.ok, name, [state, x.host, x.usage].filter(Boolean).join(' · '));
+  const gone = x => x.configured ? 'offline' : 'not connected yet';
+  const failing = x => 'failing: ' + (x.error || 'unhealthy');
   $('modelList').innerHTML =
     row(o.available, 'Orchestrator', o.available ? (o.draftModel === o.criticModel ? 'Single pass: ' + o.draftModel : 'Draft: ' + o.draftModel + ' / Critic: ' + o.criticModel) : 'No model available') +
-    (p.relay ? row(p.relay.ok, 'Antigravity Plan Relay', [p.relay.host, p.relay.ok ? 'online' : p.relay.configured ? 'offline' : p.relay.error, p.relay.usage].filter(Boolean).join(' · ')) : '') +
+    relayRow('Linux Cloud VM Relay (Primary)', r.cloud, r.cloud.ok ? (r.cloud.healthy === false ? 'degraded, ' + failing(r.cloud) : 'online') : r.cloud.connected ? failing(r.cloud) : gone(r.cloud)) +
+    relayRow('PC Relay (Fallback)', r.pc, r.pc.disabled ? 'disabled (Never)' : !r.pc.connected ? gone(r.pc) : r.pc.healthy === false ? failing(r.pc)
+      : r.activeRole === 'pc' ? 'active' : 'standby (Cloud online)') +
     row(p.gemini.ok, 'Gemini API',p.gemini.ok ? p.gemini.count + ' chat models' : p.gemini.error) +
     row(p.anthropic.ok, 'Anthropic API', p.anthropic.ok ? p.anthropic.count + ' models' : p.anthropic.error) +
     catalog.models.map(m => row(m.available, label(m), m.available ? '' : m.reason)).join('');
 }
 
 async function loadModels(force) {
+  const seq = ++loadSeq; // a slower, older answer must not overwrite a newer one
   $('modelsRefresh').disabled = true;
-  try { catalog = await api('/api/models' + (force ? '?refresh=1' : '')); renderModels(); }
-  catch (e) {
+  try {
+    const out = await api('/api/models' + (force ? '?refresh=1' : ''));
+    if (seq === loadSeq) { catalog = out; renderModels(); }
+  } catch (e) {
+    if (seq !== loadSeq) return;
     $('modelsBtn').textContent = 'Models !';
     $('modelList').innerHTML = '<div class="row err">' + esc(e.message) + '</div>';
-  } finally { $('modelsRefresh').disabled = false; }
+    renderBanner('down-bg', 'Could not check models: ' + e.message);
+  } finally { if (seq === loadSeq) $('modelsRefresh').disabled = false; }
 }
+const openModels = () => { $('models').showModal(); loadModels(); }; // relay status and usage are live
+
+// Off-screen drawer on phones: keep aria-hidden in step with it.
+const narrow = matchMedia('(max-width:760px)');
+const drawer = open => {
+  document.body.classList.toggle('open', open);
+  $('drawer').setAttribute('aria-hidden', String(narrow.matches && !open));
+};
+narrow.onchange = () => drawer(document.body.classList.contains('open'));
 
 async function loadList() {
   const { conversations } = await api('/api/conversations');
@@ -809,7 +973,7 @@ function render(data) {
 async function openConv(id) {
   if (current !== id) { $('msgs').innerHTML = ''; $('artBtn').hidden = true; $('composer').hidden = true; $('title').textContent = 'Loading...'; }
   current = id;
-  document.body.classList.remove('open');
+  drawer(false);
   const data = await api('/api/conversations/' + encodeURIComponent(id));
   if (current !== id) return;
   render(data);
@@ -819,7 +983,7 @@ async function openConv(id) {
 }
 
 const report = e => status(e.message, true);
-const route = () => { const id = decodeURIComponent(location.hash.slice(1)); status(); if (id) openConv(id).catch(report); else document.body.classList.add('open'); };
+const route = () => { const id = decodeURIComponent(location.hash.slice(1)); status(); if (id) openConv(id).catch(report); else drawer(true); };
 
 async function start() {
   await api('/api/me');
@@ -840,24 +1004,40 @@ $('logout').onclick = async () => { await api('/api/logout', {}).catch(report); 
 $('list').onclick = e => {
   const li = e.target.closest('li[data-id]');
   if (!li) return;
-  if (decodeURIComponent(location.hash.slice(1)) === li.dataset.id) document.body.classList.remove('open');
+  if (decodeURIComponent(location.hash.slice(1)) === li.dataset.id) drawer(false);
   else location.hash = encodeURIComponent(li.dataset.id);
 };
 $('refresh').onclick = () => loadList().then(() => current && !busy && openConv(current)).catch(report);
-$('menu').onclick = () => document.body.classList.add('open');
-$('scrim').onclick = () => document.body.classList.remove('open');
+$('menu').onclick = () => drawer(true);
+$('scrim').onclick = () => drawer(false);
 $('artBtn').onclick = () => $('arts').showModal();
 $('artClose').onclick = () => $('arts').close();
-$('modelsBtn').onclick = () => { $('models').showModal(); loadModels(); }; // relay status and usage are live
+$('modelsBtn').onclick = openModels;
+$('planBanner').onclick = e => { if (e.target.closest('[data-open-models]')) openModels(); };
+$('pcFallback').onchange = async () => {
+  const select = $('pcFallback'), mode = select.value;
+  select.disabled = true; $('pcNote').textContent = 'Saving...';
+  try {
+    await api('/api/relay/pc-fallback', {mode: mode});
+    $('pcNote').textContent = mode === 'never' ? 'PC fallback disabled.' : 'PC fallback set to Auto.';
+    status($('pcNote').textContent);
+    await loadModels();
+  } catch (e) {
+    $('pcNote').textContent = 'Not saved: ' + e.message;
+    if (catalog) select.value = catalog.providers.relay.pcFallback;
+  } finally { select.disabled = false; }
+};
 $('modelsClose').onclick = () => $('models').close();
 $('modelsRefresh').onclick = () => loadModels(true);
-$('modelSelect').onchange = () => saveModel($('modelSelect').value);
+$('modelSelect').onchange = () => { chosen = $('modelSelect').value; saveModel(chosen); };
 $('input').oninput = grow;
 $('input').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('composer').requestSubmit(); } };
 $('composer').onsubmit = async e => {
   e.preventDefault();
   const text = $('input').value.trim(), id = current, model = $('modelSelect').value;
-  if (!text || !id || !model || busy) return;
+  if (busy) return;
+  if (!model) { status('No model is online. Open Models to check your Linux cloud relay or PC fallback.', true); $('models').showModal(); loadModels(); return; }
+  if (!text || !id) return;
   busy = true; $('send').disabled = true; $('input').value = ''; grow();
   status(model === 'orchestrator' ? 'Drafting and reviewing... this can take a while' : 'Thinking...');
   $('msgs').insertAdjacentHTML('beforeend', bubble({role:'user', source:'mobile', content:text, created_at:new Date().toISOString()}));
@@ -891,7 +1071,7 @@ $('composer').onsubmit = async e => {
     report(err);
     if (relay && err.status === 503) loadModels(); // show the relay as offline and switch to a usable model
   } finally {
-    busy = false; $('send').disabled = false;
+    busy = false; $('send').disabled = !$('modelSelect').value;
     if (current === id) await openConv(id).catch(() => {});
     loadList().catch(() => {});
   }
@@ -922,9 +1102,11 @@ async function livePoll() {
   finally { polling = false; }
 }
 setInterval(livePoll, 5000);
+// Keeps the failover banner current without reopening the app.
+setInterval(() => { if (!document.hidden && !$('app').hidden && !busy) loadModels(); }, 60000);
 window.onhashchange = route;
 // Returning to the app: wake a pending send to re-check right away, otherwise refresh.
-document.onvisibilitychange = () => { if (document.hidden || $('app').hidden) return; if (busy) wake(); else $('refresh').onclick(); };
+document.onvisibilitychange = () => { if (document.hidden || $('app').hidden) return; if (busy) wake(); else { $('refresh').onclick(); loadModels(); } };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
 start().catch(err => { if ($('login').hidden) { showLogin(); $('loginErr').textContent = err.message; } });
 </script></body></html>`;

@@ -1,6 +1,7 @@
 {
   "name": "agy-mobile-bridge",
   "private": true,
-  "scripts": { "dev": "wrangler dev", "deploy": "wrangler deploy" },
+  "type": "module",
+  "scripts": { "dev": "wrangler dev", "deploy": "wrangler deploy", "test": "node --test test_worker.mjs" },
   "devDependencies": { "wrangler": "^4.0.0" }
 }

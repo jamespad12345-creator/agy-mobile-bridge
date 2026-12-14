@@ -91,7 +91,7 @@ test('heartbeat feeds live model discovery', async () => {
   assert.equal((await user('/api/models')).body.providers.relay.count, 1);
   DB.raw.prepare('UPDATE relay_state SET last_seen=?').run(OLD());
   ({ body } = await user('/api/models'));
-  assert.equal(body.providers.relay.error, 'Relay offline');
+  assert.equal(body.providers.relay.error, 'Linux cloud relay is offline and PC fallback is not connected');
   assert.equal(body.models.find(m => m.id === 'relay:neon').available, false);
 });
 
@@ -125,7 +125,7 @@ test('claim, complete, duplicate completion', async () => {
   assert.deepEqual((await relay('complete', { id: jobId, reply: 'again' })).body, { ok: true, duplicate: true });
   const { messages } = (await user('/api/conversations/c1')).body;
   assert.equal(messages.length, 2);
-  assert.deepEqual([messages[1].id, messages[1].content, messages[1].synced_to_pc], ['relay:' + jobId, 'do this\n[[meta: Antigravity Plan · neon]]', 0]);
+  assert.deepEqual([messages[1].id, messages[1].content, messages[1].synced_to_pc], ['relay:' + jobId, 'do this\n[[meta: Antigravity Plan (Cloud) · neon]]', 0]);
   assert.equal(DB.raw.prepare('SELECT usage_text FROM relay_state').get().usage_text, 'Gemini: 40% wk');
   assert.equal((await relay('complete', { id: 'missing' })).status, 404);
   assert.equal(count('messages'), 2);
@@ -140,9 +140,9 @@ test('failed and oversized replies', async () => {
     const res = await relay('complete', { id: jobId, ...data });
     return { res, row: DB.raw.prepare('SELECT content, synced_to_pc FROM messages WHERE id=?').get('relay:' + jobId) };
   };
-  const bad = await finish({ error: 'quota\nexhausted' });
+  const bad = await finish({ error: 'process\ncrashed' });
   assert.equal(bad.res.body.status, 'failed');
-  assert.deepEqual([bad.row.content, bad.row.synced_to_pc], ['[Error: quota exhausted]\n[[meta: Error]]', 1]);
+  assert.deepEqual([bad.row.content, bad.row.synced_to_pc], ['[Error: process crashed]\n[[meta: Error]]', 1]);
   assert.match((await finish({ reply: 'x'.repeat(30000) })).row.content, /^x{24000}\n…\[truncated\]\n\[\[meta: /);
 });
 
@@ -199,7 +199,7 @@ test('late success after a claim timeout replaces the error reply', async () => 
   assert.equal(job().status, 'failed');
   assert.deepEqual((await relay('complete', { id: jobId, error: 'also late' })).body, { ok: true, duplicate: true });
   assert.deepEqual((await relay('complete', { id: jobId, reply: 'real answer' })).body, { ok: true, status: 'done', late: true });
-  assert.deepEqual([row().content, row().synced_to_pc], ['real answer\n[[meta: Antigravity Plan · neon]]', 0]);
+  assert.deepEqual([row().content, row().synced_to_pc], ['real answer\n[[meta: Antigravity Plan (Cloud) · neon]]', 0]);
   assert.deepEqual([job().status, job().error], ['done', '']);
   assert.deepEqual((await relay('complete', { id: jobId, reply: 'again' })).body, { ok: true, duplicate: true });
   assert.equal((await user('/api/conversations/c1')).body.messages.length, 2);
@@ -231,8 +231,153 @@ test('unmigrated database keeps working', async () => {
   assert.equal((await send('hi')).status, 503);
 });
 
-test('PWA script parses', async () => {
+const pcBeat = relay => relay('poll', { role: 'pc', heartbeat: true, host: 'my-pc', models: [{ id: 'neon', name: 'Neon' }] });
+const relayInfo = async user => (await user('/api/models')).body.providers.relay;
+
+test('PC stands by while the cloud relay is online', async () => {
+  const { DB, user, relay, online, send } = await setup();
+  await online();
+  await pcBeat(relay);
+  await send('hello');
+  assert.deepEqual((await relay('poll', { role: 'pc' })).body, { job: null, standby: 'cloud_online' });
+  assert.equal(DB.raw.prepare('SELECT status FROM relay_jobs').get().status, 'queued');
+  const info = await relayInfo(user);
+  assert.deepEqual([info.activeRole, info.notice, info.host, info.pc.connected, info.pc.ok], ['cloud', null, 'test-vm', true, true]);
+  assert.ok((await relay('poll', { role: 'cloud' })).body.job);
+});
+
+test('legacy default row counts as the cloud relay', async () => {
+  const { DB, user, relay } = await setup();
+  DB.raw.prepare("INSERT INTO relay_state(id,host,last_seen) VALUES('default','old-vm',?)").run(NOW());
+  assert.equal((await relayInfo(user)).activeRole, 'cloud');
+  assert.equal((await relay('poll', { role: 'pc' })).body.standby, 'cloud_online');
+});
+
+test('PC takes over when the cloud relay is stale', async () => {
+  const { DB, user, relay, online, send } = await setup();
+  await online();
+  DB.raw.prepare("UPDATE relay_state SET last_seen=? WHERE id='cloud'").run(OLD());
+  await pcBeat(relay);
+  const info = await relayInfo(user);
+  assert.deepEqual([info.activeRole, info.ok, info.error], ['pc', true, null]);
+  assert.equal(info.notice, 'Linux cloud relay is offline — running on PC (my-pc)');
+  const { body: { jobId } } = await send('hello');
+  assert.equal((await relay('poll', { role: 'pc' })).body.job.id, jobId);
+  await relay('complete', { id: jobId, role: 'pc', reply: 'from pc', usage: 'PC usage' });
+  assert.equal(DB.raw.prepare("SELECT usage_text FROM relay_state WHERE id='pc'").get().usage_text, 'PC usage');
+  assert.equal((await user('/api/conversations/c1')).body.messages.at(-1).content, 'from pc\n[[meta: Antigravity Plan (PC) · neon]]');
+});
+
+test('PC fallback preference: never blocks claims, auto restores them', async () => {
+  const { user, relay, call, send } = await setup();
+  await pcBeat(relay);
+  await send('hello');
+  assert.equal((await call('/api/relay/pc-fallback', { data: { mode: 'never' } })).status, 401);
+  assert.equal((await relay('pc-fallback', { mode: 'never' })).status, 401); // relay token is not a user session
+  for (const mode of ['off', '', undefined, ['never']]) assert.equal((await user('/api/relay/pc-fallback', { mode })).status, 400);
+  assert.deepEqual((await user('/api/relay/pc-fallback', { mode: 'never' })).body, { ok: true, mode: 'never' });
+  assert.deepEqual((await relay('poll', { role: 'pc' })).body, { job: null, standby: 'pc_disabled' });
+  let info = await relayInfo(user);
+  assert.deepEqual([info.activeRole, info.pcFallback, info.pc.disabled, info.pc.ok, info.count], [null, 'never', true, false, 0]);
+  assert.equal(info.notice, 'Linux cloud relay is offline (PC fallback is set to Never)');
+  const refused = await send('again');
+  assert.deepEqual([refused.status, refused.body.error], [503, info.notice]);
+  await user('/api/relay/pc-fallback', { mode: 'auto' });
+  info = await relayInfo(user);
+  assert.deepEqual([info.activeRole, info.pcFallback], ['pc', 'auto']);
+  assert.ok((await relay('poll', { role: 'pc' })).body.job);
+});
+
+test('unhealthy cloud relay fails over to PC and recovers on healthy heartbeat', async () => {
+  const { user, relay, online, send } = await setup();
+  await online();
+  await relay('poll', { role: 'pc', heartbeat: true, host: 'desk-1', models: [{ id: 'neon', name: 'Neon' }] });
+  // Auth/quota error marks cloud unhealthy immediately -> cloud yields, PC claims, notice explains why.
+  const { body: { jobId } } = await send('first');
+  assert.equal((await relay('poll', { role: 'cloud' })).body.job.id, jobId);
+  await relay('complete', { id: jobId, role: 'cloud', error: 'agy not signed in' });
+  let info = await relayInfo(user);
+  assert.deepEqual([info.activeRole, info.cloud.ok, info.cloud.healthy, info.pc.ok], ['pc', false, false, true]);
+  assert.match(info.notice, /Linux cloud relay is failing \(agy not signed in\) — running on PC \(desk-1\)/);
+  const { body: { jobId: job2 } } = await send('second');
+  assert.deepEqual((await relay('poll', { role: 'cloud' })).body, { job: null, standby: 'cloud_unhealthy' });
+  assert.equal((await relay('poll', { role: 'pc' })).body.job.id, job2);
+  // Healthy heartbeat restores cloud as primary; explicit healthy:false fails over again.
+  await relay('poll', { role: 'cloud', heartbeat: true, healthy: true });
+  assert.equal((await relayInfo(user)).activeRole, 'cloud');
+  await relay('poll', { role: 'cloud', heartbeat: true, healthy: false, health_error: 'token expired' });
+  info = await relayInfo(user);
+  assert.equal(info.activeRole, 'pc');
+  assert.match(info.notice, /token expired/);
+});
+
+test('solo unhealthy cloud relay stays usable with a warning instead of a 503 lockout', async () => {
+  const { relay, user, online, send } = await setup();
+  await online(); // no PC relay at all
+  const { body: { jobId } } = await send('first');
+  assert.equal((await relay('poll', { role: 'cloud' })).body.job.id, jobId);
+  await relay('complete', { id: jobId, role: 'cloud', error: 'agy not signed in' });
+  const info = await relayInfo(user);
+  assert.deepEqual([info.activeRole, info.ok, info.cloud.ok, info.cloud.healthy, info.error], ['cloud', true, true, false, null]);
+  assert.equal(info.notice, 'Linux cloud relay reported an error (agy not signed in) — retrying on Cloud (no healthy PC fallback)');
+  const again = await send('second');
+  assert.equal(again.status, 202);
+  assert.equal((await relay('poll', { role: 'cloud' })).body.job.id, again.body.jobId); // not standby
+});
+
+test('prompt/input errors do not mark the relay unhealthy or fail over', async () => {
+  const { DB, relay, user, online, send } = await setup();
+  await online();
+  await pcBeat(relay);
+  for (const msg of ['one', 'two']) { // twice: a generic error would hit the 2-failure threshold
+    const { body: { jobId } } = await send(msg);
+    assert.equal((await relay('poll', { role: 'cloud' })).body.job.id, jobId);
+    assert.equal((await relay('complete', { id: jobId, role: 'cloud', error: 'input exceeds token limit' })).body.status, 'failed');
+  }
+  const info = await relayInfo(user);
+  assert.deepEqual([info.activeRole, info.cloud.healthy, info.notice], ['cloud', true, null]);
+  assert.equal(DB.raw.prepare("SELECT 1 FROM relay_state WHERE id='_health_cloud'").get(), undefined);
+  assert.deepEqual((await relay('poll', { role: 'pc' })).body, { job: null, standby: 'cloud_online' });
+});
+
+test('relay only claims jobs for models it offers', async () => {
+  const { DB, relay, send } = await setup();
+  await relay('poll', { heartbeat: true, host: 'vm', models: [{ id: 'neon' }, { id: 'model-cloud-only' }] });
+  DB.raw.prepare("UPDATE relay_state SET last_seen=? WHERE id='cloud'").run(OLD()); // cloud goes offline
+  await pcBeat(relay); // PC offers only neon
+  DB.raw.prepare("INSERT INTO messages(id,conversation_id,role,content,source,synced_to_pc,created_at) VALUES('u0','c1','user','x','mobile',0,?)")
+    .run(new Date(Date.now() - 5000).toISOString());
+  DB.raw.prepare("INSERT INTO relay_jobs(id,conversation_id,user_message_id,model,created_at) VALUES('j-cloud','c1','u0','model-cloud-only',?)")
+    .run(new Date(Date.now() - 5000).toISOString()); // older, so it would be picked first without the filter
+  const { body: { jobId } } = await send('for pc');
+  assert.equal((await relay('poll', { role: 'pc' })).body.job.id, jobId);
+  assert.equal((await relay('poll', { role: 'pc' })).body.job, null);
+  const skipped = DB.raw.prepare("SELECT status, error FROM relay_jobs WHERE id='j-cloud'").get();
+  assert.deepEqual([skipped.status, skipped.error], ['queued', '']); // skipped, not claimed and failed
+});
+
+test('Gemini 429 distinguishes rate limit from quota exhaustion', async () => {
+  const { user } = await setup({ GEMINI_API_KEY: 'test-key' });
+  globalThis.fetch.mock.mockImplementationOnce(async () => new Response(JSON.stringify({
+    error: { message: 'Resource exhausted', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '12s' }] },
+  }), { status: 429 }));
+  let { body } = await user('/api/conversations/c1/chat', { message: 'hi', model: 'gemini-4-hydrogen' });
+  assert.equal(body.assistantMessage.content,
+    '[Error: Gemini API rate limited (429) — retry in 12s. Wait a moment or switch to an Antigravity Plan (Relay) model.]\n[[meta: Error]]');
+  globalThis.fetch.mock.mockImplementationOnce(async () => new Response(JSON.stringify({
+    error: { message: 'You exceeded your current quota, check your plan and billing details.' },
+  }), { status: 429 }));
+  ({ body } = await user('/api/conversations/c1/chat', { message: 'hi2', model: 'gemini-4-hydrogen' }));
+  assert.equal(body.assistantMessage.content,
+    '[Error: Gemini API quota exceeded (429). Switch to an Antigravity Plan (Relay) model or check your API billing.]\n[[meta: Error]]');
+});
+
+test('PWA has the relay controls and its script parses', async () => {
   const { call } = await setup();
-  const script = (await call('/')).body.match(/<script nonce="\w+">([\s\S]*)<\/script>/)[1];
+  const page = (await call('/')).body;
+  assert.match(page, /id="planBanner"/);
+  assert.match(page, /id="pcFallback"/);
+  assert.doesNotMatch(page, /\son\w+=/);
+  const script = page.match(/<script nonce="\w+">([\s\S]*)<\/script>/)[1];
   assert.doesNotThrow(() => new Function(script));
 });

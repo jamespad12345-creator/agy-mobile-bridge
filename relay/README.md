@@ -13,9 +13,9 @@ No inbound ports (beyond your own SSH). Idle polling (every 5 s) uses under ~17%
 On the PC, in `worker/`:
 
 ```powershell
-npx wrangler d1 execute agy-mobile-bridge --remote --file=migrations/001_relay.sql
-npx wrangler secret put RELAY_TOKEN   # optional, recommended: long random value used only by the relay
-npx wrangler deploy
+npx.cmd wrangler d1 execute agy-mobile-bridge --remote --file=migrations/001_relay.sql
+npx.cmd wrangler secret put RELAY_TOKEN   # optional, recommended: long random value used only by the relay
+npx.cmd wrangler deploy
 ```
 
 Without `RELAY_TOKEN`, the relay uses `SYNC_TOKEN`. Once `RELAY_TOKEN` is set, `SYNC_TOKEN` no longer works for the relay.

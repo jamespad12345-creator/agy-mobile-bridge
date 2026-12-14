@@ -159,7 +159,7 @@ class PollTest(unittest.TestCase):
         patcher = mock.patch.object(relay, "log")
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.relay = relay.Relay({"host": "vm", "agy_bin": "agy"}, self.call, clock=lambda: self.now[0], sleep=self.sleeps.append)
+        self.relay = relay.Relay({"host": "vm", "agy_bin": "agy", "role": "pc"},self.call, clock=lambda: self.now[0], sleep=self.sleeps.append)
 
     def call(self, path, data):
         self.sent.append((path, data))
@@ -174,22 +174,31 @@ class PollTest(unittest.TestCase):
 
     def test_heartbeat_on_start_change_and_interval(self):
         self.relay.models, self.relay.usage = [{"id": "m", "name": "M"}], "G: 1% wk"
-        full = {"heartbeat": True, "host": "vm", "models": self.relay.models, "usage": "G: 1% wk"}
+        full = {"role": "pc", "heartbeat": True, "host": "vm", "models": self.relay.models, "usage": "G: 1% wk"}
+        idle = {"role": "pc"}
         self.assertEqual(self.beat(), full)
         for _ in range(3):
             self.now[0] += 5
-            self.assertEqual(self.beat(), {})
+            self.assertEqual(self.beat(), idle)
         self.now[0] = 1119
-        self.assertEqual(self.beat(), {})
+        self.assertEqual(self.beat(), idle)
         self.now[0] = 1120
         self.assertEqual(self.beat(), full)
         self.relay.usage = "G: 2% wk"
         self.assertEqual(self.beat()["usage"], "G: 2% wk")
-        self.assertEqual(self.beat(), {})
+        self.assertEqual(self.beat(), idle)
 
     def test_empty_info_is_omitted_and_check_flag(self):
         self.relay.poll(check=True)
-        self.assertEqual(self.sent[-1], ("/api/relay/poll", {"heartbeat": True, "host": "vm", "check": True}))
+        self.assertEqual(self.sent[-1], ("/api/relay/poll", {"role": "pc", "heartbeat": True, "host": "vm", "check": True}))
+
+    def test_standby_logs_changes_only_and_polls_idle(self):
+        standby = {"job": None, "standby": "cloud_online"}
+        self.replies = [standby, standby, {"job": None, "standby": "pc_disabled"}, {"job": None}, {"job": None}]
+        self.relay.job_at = self.now[0]  # recently active: would otherwise poll fast
+        for expected_logs, delay in ((1, 5), (1, 5), (2, 5), (3, 2), (3, 2)):
+            self.assertIsNone(self.relay.poll())
+            self.assertEqual((relay.log.call_count, self.relay.delay()), (expected_logs, delay))
 
     def test_failed_heartbeat_is_resent(self):
         self.replies = [OSError("down")]
@@ -238,7 +247,7 @@ class PollTest(unittest.TestCase):
         self.replies = [OSError("down"), {"ok": True}]
         self.run_job({"return_value": {"reply": "r", "error": "", "duration": 2.4}})
         self.assertEqual([p for p, _ in self.sent], ["/api/relay/complete"] * 2)
-        self.assertEqual(self.sent[-1][1], {"id": "j1", "reply": "r", "meta": "Antigravity Plan · m · 2s", "usage": "U"})
+        self.assertEqual(self.sent[-1][1], {"id": "j1", "role": "pc", "reply": "r", "meta": "Antigravity Plan (PC) · m · 2s", "usage": "U"})
         self.assertEqual(self.sleeps, [1])
 
     def test_cleanup_runs_after_completion(self):
@@ -293,6 +302,28 @@ class PollTest(unittest.TestCase):
         self.assertIn("invalid model id", self.sent[0][1]["error"])
         self.assertNotIn("reply", self.sent[0][1])
 
+    def test_health_heartbeat_on_model_probe_failure_and_recovery(self):
+        self.replies = [{"job": None}, {"job": None}]
+        with mock.patch.object(relay, "list_agy_models", side_effect=RuntimeError("not signed in")), \
+                mock.patch.object(relay, "get_agy_usage", return_value=""):
+            self.relay.refresh_info()
+            self.relay.poll()
+        self.assertFalse(self.sent[-1][1]["healthy"])
+        self.assertIn("not signed in", self.sent[-1][1]["health_error"])
+        self.now[0] += 100
+        with mock.patch.object(relay, "list_agy_models", return_value=[{"id": "m", "name": "M"}]), \
+                mock.patch.object(relay, "get_agy_usage", return_value=""):
+            self.relay.refresh_info()
+            self.relay.poll()
+        self.assertTrue(self.sent[-1][1]["healthy"])
+
+    def test_log_swallows_oserror(self):
+        bad = mock.Mock()
+        bad.write.side_effect = PermissionError("locked")
+        bad.encoding = "utf-8"
+        with mock.patch.object(relay.sys, "stdout", bad):
+            relay.log("should not raise")
+
 
 class LockTest(unittest.TestCase):
     def test_single_instance(self):
@@ -322,6 +353,20 @@ class ConfigTest(unittest.TestCase):
                     "ftp://localhost", "bridge.example.com", ""):
             with self.subTest(url=url), self.assertRaises(SystemExit):
                 self.load({"worker_url": url, "relay_token": "t"})
+
+    def test_role_default_and_overrides(self):
+        self.assertEqual((relay.default_role("nt"), relay.default_role("posix")), ("pc", "cloud"))
+        base = {"worker_url": "https://bridge.example.com", "sync_token": "t"}
+        self.assertEqual(self.load(base)["role"], relay.default_role())
+        for role in relay.ROLES:
+            self.assertEqual(self.load({**base, "role": role})["role"], role)
+        self.assertEqual(self.load({**base, "role": "pc"}, {"AGY_RELAY_ROLE": "cloud"})["role"], "cloud")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(base), encoding="utf-8")
+            self.assertEqual(relay.load_config(path, env={"AGY_RELAY_ROLE": "cloud"}, role="pc")["role"], "pc")
+        with self.assertRaises(SystemExit):
+            self.load({**base, "role": "laptop"})
 
     def test_token_required_and_env_overrides(self):
         base = {"worker_url": "https://bridge.example.com", "sync_token": "from-file", "host": "h" * 100}

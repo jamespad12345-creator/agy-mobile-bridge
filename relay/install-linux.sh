@@ -128,7 +128,7 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 
 # 7. Verify end to end before starting the service.
 say "Checking agy and Worker access"
-"$run" /usr/bin/python3 "$share_dir/relay.py" --config "$cfg" --check || die "check failed (see above); fix it and re-run"
+"$run" /usr/bin/python3 "$share_dir/relay.py" --config "$cfg" --role cloud --check || die "check failed (see above); fix it and re-run"
 
 # 8. Service.
 say "Installing the systemd user service"
@@ -140,7 +140,7 @@ Description=Antigravity Plan relay
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=%h/.local/share/agy-mobile-relay/run-with-keyring.sh /usr/bin/python3 %h/.local/share/agy-mobile-relay/relay.py --config %h/.config/agy-mobile-relay/config.json
+ExecStart=%h/.local/share/agy-mobile-relay/run-with-keyring.sh /usr/bin/python3 %h/.local/share/agy-mobile-relay/relay.py --config %h/.config/agy-mobile-relay/config.json --role cloud
 Restart=always
 RestartSec=5
 
