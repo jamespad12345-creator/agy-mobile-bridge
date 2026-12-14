@@ -34,6 +34,51 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(msgs[0]["created_at"], "2026-01-01T00:00:00.000Z")
         self.assertLess(len(msgs[2]["content"]), sync.MSG_CAP + 20)
 
+    def test_checkpoint_extraction(self):
+        key = "AIza" + "A1" * 18
+        summary = "summary " + key + " " + "y" * (sync.MSG_CAP + 100)
+        path = self.transcript([
+            {"step_index": 0, "type": "USER_INPUT", "content": "hi"},
+            {"step_index": 1, "type": "CHECKPOINT", "created_at": "2026-01-01T00:00:00Z", "content": summary},
+        ])
+        msg = sync.parse_transcript(path)[1]
+        self.assertEqual((msg["id"], msg["role"]), ("conv-1:1", "checkpoint"))
+        self.assertGreater(len(msg["content"]), sync.MSG_CAP)  # uses CHECKPOINT_CAP, not MSG_CAP
+        self.assertIn("[REDACTED]", msg["content"])
+        self.assertNotIn(key, msg["content"])
+
+    def test_checkpoint_truncated_uses_full_transcript(self):
+        cut = lambda step, **kw: {"step_index": step, "type": "CHECKPOINT", "content": f"short {step}",
+                                  "truncated_fields": ["content"], **kw}
+        path = self.transcript([cut(1), cut(2), cut(3, content=""),
+                                {"step_index": 4, "type": "CHECKPOINT", "content": "complete"}])
+        contents = lambda: [m["content"] for m in sync.parse_transcript(path)]
+        self.assertEqual(contents(), ["short 1", "short 2", "complete"])  # no full transcript yet
+
+        key = "ghp_" + "a1" * 18
+        full = [{"step_index": 1, "type": "CHECKPOINT", "content": f"full one {key}"},
+                {"step_index": 3, "type": "CHECKPOINT", "content": "full three"},
+                {"step_index": 4, "type": "CHECKPOINT", "content": "must not replace untruncated"}]
+        path.with_name(sync.FULL_TRANSCRIPT).write_text("\n".join(map(json.dumps, full)), encoding="utf-8")
+        self.assertEqual(contents(), ["full one [REDACTED]", "short 2", "full three", "complete"])
+
+    def test_full_transcript_change_triggers_reparse(self):
+        path = self.transcript([{"step_index": 1, "type": "CHECKPOINT", "content": "short", "truncated_fields": ["content"]}])
+        cache = {}
+        first = sync.build_payload("conv-1", path, {}, cache)
+        self.assertEqual(first["messages"][0]["content"], "short")
+        path.with_name(sync.FULL_TRANSCRIPT).write_text(
+            json.dumps({"step_index": 1, "type": "CHECKPOINT", "content": "the full summary"}), encoding="utf-8")
+        second = sync.build_payload("conv-1", path, {}, cache, first["content_hash"])
+        self.assertEqual(second["messages"][0]["content"], "the full summary")
+
+    def test_max_turns(self):
+        self.assertEqual(sync.MAX_TURNS, 500)
+        records = [{"step_index": i, "type": "PLANNER_RESPONSE", "content": f"m{i}"} for i in range(sync.MAX_TURNS + 7)]
+        msgs = sync.parse_transcript(self.transcript(records))
+        self.assertEqual(len(msgs), 500)
+        self.assertEqual((msgs[0]["content"], msgs[-1]["content"]), ("m7", "m506"))
+
     def test_scrub_secrets(self):
         pem = lambda kind: f"-----BEGIN {kind}PRIVATE KEY-----\nMIIabc\n-----END {kind}PRIVATE KEY-----"
         for secret in ("AIza" + "A1" * 18, "sk-" + "a1" * 12, "ghp_" + "a1" * 18, "Bearer abc.def-ghi==",

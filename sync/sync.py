@@ -9,8 +9,10 @@ BRAIN = Path.home() / ".gemini" / "antigravity" / "brain"
 PROJECTS_ROOT = Path("c:/projects")
 STATE_FILE, LOG_FILE, HANDOFF = HERE / ".sync_state.json", HERE / "sync.log", "mobile_handoff.md"
 LOCK_NAME = ".sync.lock"  # lives next to STATE_FILE
-MSG_CAP, MAX_TURNS, ART_CAP, MAX_ARTS = 12000, 80, 16000, 30
-FMT = 2  # message format version: hashed into payloads, so bumping it re-pushes everything
+MSG_CAP, MAX_TURNS, ART_CAP, MAX_ARTS = 12000, 500, 16000, 30
+CHECKPOINT_CAP = 32000
+FULL_TRANSCRIPT = "transcript_full.jsonl"  # sibling of transcript.jsonl with untruncated fields
+FMT = 3 # message format version: hashed into payloads, so bumping it re-pushes everything
 ACTIVE_SECS, PRUNE_BATCH = 60, 500
 REQUEST_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>")
 # Wrapper blocks: SKILL or ALL_CAPS_WITH_UNDERSCORES, so ordinary XML/HTML typed by the user survives.
@@ -20,7 +22,7 @@ SLASH_RE = re.compile(r"(/[a-z0-9_-]+)\s+is a \[Slash Command\]")
 MODEL_RE = re.compile(r"Model Selection`?[^\n]*?\bto\s+`?([^\n`]+?)(?=`|\.(?:\s|$)|\n|$)")
 META_LINE_RE = re.compile(r"(?:^|\n)\[\[meta: [^\n]*\]\]\s*$")
 LITERAL_SECRETS = []  # runtime values (e.g. configured sync_token) always redacted verbatim
-ROLES = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}
+ROLES = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant", "CHECKPOINT": "checkpoint"}
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 SUMMARY_RE = re.compile(r"""c:[\\/]+projects[\\/]+(?:[^\\/:*?"<>|\r\n`']+[\\/]+)*?PROJECT-SUMMARY\.md""", re.I)
 SECRETS = [re.compile(p) for p in (
@@ -112,21 +114,41 @@ def format_user_input(content):
     return text
 
 
+def full_checkpoints(path):
+    """step_index -> untruncated CHECKPOINT content from the full transcript; {} when unavailable."""
+    found = {}
+    try:
+        for _, rec in iter_records(Path(path).with_name(FULL_TRANSCRIPT)):
+            step, content = rec.get("step_index"), rec.get("content")
+            if rec.get("type") == "CHECKPOINT" and step is not None and isinstance(content, str) and content.strip():
+                found[step] = content
+    except OSError:
+        pass
+    return found
+
+
 def scan_transcript(path, conv_id=None):
     """-> (last MAX_TURNS messages, referenced PROJECT-SUMMARY paths)."""
     conv_id = conv_id or Path(path).parents[2].name
-    msgs, summaries, last_ts = {}, set(), ""
+    msgs, summaries, last_ts, full = {}, set(), "", None
     for n, rec in iter_records(path):
         for s in strings(rec):
             if "PROJECT-SUMMARY" in s.upper():
                 summaries.update(re.sub(r"[\\/]+", "/", m) for m in SUMMARY_RE.findall(s))
         role, content = ROLES.get(rec.get("type")), rec.get("content")
+        step = rec.get("step_index")
+        if role == "checkpoint" and rec.get("truncated_fields") and step is not None:
+            if full is None:  # read the full transcript at most once, and only when needed
+                full = full_checkpoints(path)
+            content = full.get(step, content)
         if not role or not isinstance(content, str) or not content.strip():
             continue
-        step = rec.get("step_index")
         mid = f"{conv_id}:{step if step is not None else f'L{n}'}"
         last_ts = iso(rec.get("created_at")) or last_ts
-        content = format_user_input(content) if role == "user" else clean(content, MSG_CAP)
+        if role == "user":
+            content = format_user_input(content)
+        else:
+            content = clean(content, CHECKPOINT_CAP if role == "checkpoint" else MSG_CAP)
         if content:
             msgs[mid] = {"id": mid, "role": role, "content": content, "created_at": last_ts}
     return list(msgs.values())[-MAX_TURNS:], sorted(summaries)
@@ -262,7 +284,8 @@ def stat_signature(conv_dir, tsig, summaries, info):
 def build_payload(cid, transcript, meta, cache, pushed_hash=None):
     """Full payload, or an {id, content_hash} stub (nothing read) when unchanged since the push of pushed_hash."""
     st = transcript.stat()
-    tsig = (st.st_mtime_ns, st.st_size)
+    # The full transcript may be written after the short one, so it is part of the change signature.
+    tsig = (st.st_mtime_ns, st.st_size, file_sig(transcript.with_name(FULL_TRANSCRIPT)))
     entry = cache.get(cid)
     if not isinstance(entry, dict) or entry.get("tsig") != tsig:  # reparse only changed transcripts
         entry = cache[cid] = {"tsig": tsig, "scan": scan_transcript(transcript, cid)}

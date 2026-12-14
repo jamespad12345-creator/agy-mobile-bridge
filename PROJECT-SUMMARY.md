@@ -3,7 +3,7 @@
 Cloudflare Workers + D1 mobile PWA and pure-Python PC sync daemon that mirrors local Antigravity conversations to mobile (read-only chat via Gemini API while the PC is off) with safe two-way handoff back to PC.
 
 ## Components
-- `worker/` — Self-contained Cloudflare Worker (`src/index.js`), D1 schema (`schema.sql`), `wrangler.jsonc`, and dark-mode mobile PWA with passphrase HttpOnly cookie login, Flash/Pro model toggle, artifacts viewer, and Gemini API proxy.
+- `worker/` — Self-contained Cloudflare Worker (`src/index.js`), D1 schema (`schema.sql`), `wrangler.jsonc`, and dark-mode mobile PWA with passphrase HttpOnly cookie login, live model discovery and switcher (Gemini, plus Claude with `ANTHROPIC_API_KEY`), 2-step draft/critic Orchestrator, compaction-aware history, artifacts viewer, and model API proxy.
 - `sync/` — Zero-dependency Python 3 sync daemon/CLI (`sync.py` + unit tests in `test_sync.py`):
   - Discovers recent + pinned/mobile-tagged Antigravity conversations (`~/.gemini/antigravity/brain/`) and `ConversationService` metadata.
   - Scrubs secrets/tokens (API keys, private keys, URL credentials, env/JSON secrets, and runtime literal `sync_token`) before upload.
