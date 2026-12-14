@@ -7,5 +7,7 @@ sync/.passphrase.txt
 sync/.sync.lock
 sync/sync.log
 sync/.sync_state.tmp
-sync/sync.log
+relay/config.json
+relay/.relay.lock
+relay/relay.log
 __pycache__/

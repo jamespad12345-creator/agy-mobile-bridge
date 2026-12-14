@@ -1,0 +1,1 @@
+{ "worker_url": "https://agy-mobile-bridge.<your-subdomain>.workers.dev", "sync_token": "REPLACE_WITH_RELAY_OR_SYNC_TOKEN", "agy_bin": "agy", "host": "my-relay" }

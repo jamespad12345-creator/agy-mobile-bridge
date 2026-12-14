@@ -4,7 +4,8 @@
   "compatibility_date": "2026-01-01",
   "d1_databases": [
     { "binding": "DB", "database_name": "agy-mobile-bridge", "database_id": "d88a941e-9fe5-4d1e-80fe-c960be55bfdb" }
-  ]
+  ],
+  "observability": { "enabled": true, "traces": { "enabled": true } }
   // Models are discovered live. Optional fallback if the Gemini listing fails:
   // , "vars": { "GEMINI_FLASH_MODEL": "<model-id>", "GEMINI_PRO_MODEL": "<model-id>" }
 }

@@ -40,6 +40,20 @@ py sync/sync.py --once
 
 Open the Worker URL on the phone, sign in, and use "Add to Home screen".
 
+## Antigravity Plan Relay (optional)
+
+Answer phone messages with your Antigravity plan (instead of API keys) while the PC is off, using `relay.py` on a small cloud VM.
+
+A database created before the relay existed needs the additive, re-runnable migration (new ones get the tables from `schema.sql`):
+
+```powershell
+cd worker
+npx wrangler d1 execute agy-mobile-bridge --remote --file=migrations/001_relay.sql
+npx wrangler deploy
+```
+
+Then follow [`relay/README.md`](relay/README.md) to set up the VM. Tests: `py -m unittest discover -s relay`.
+
 ## Daily use
 
 | Command | Effect |
