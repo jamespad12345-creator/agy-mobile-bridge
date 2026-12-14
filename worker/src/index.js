@@ -112,8 +112,8 @@ async function getJson(url, headers) {
   return out;
 }
 
-// Gemini tiers: 0 Pro, 1 Flash, 2 Lite, 3 other.
-const geminiTier = id => (/lite/.test(id) ? 2 : /(^|-)pro(-|$)/.test(id) ? 0 : /(^|-)flash(-|$)/.test(id) ? 1 : 3);
+// Gemini tiers: 0 Pro/Neon/Argon/Carbon, 1 Flash/Hydrogen, 2 Lite, 3 other.
+const geminiTier = id => (/lite/.test(id) ? 2 : /(^|-)(pro|neon|argon|carbon)(-|$)/.test(id) ? 0 : /(^|-)(flash|hydrogen)(-|$)/.test(id) ? 1 : 3);
 const geminiVersion = id => { const v = id.match(/^gemini-(\d+)(?:\.(\d+))?/); return v ? [+v[1], +(v[2] || 0)] : [0, 0]; };
 const unstable = id => (/preview|exp/.test(id) ? 1 : 0);
 
