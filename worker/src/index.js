@@ -23,18 +23,20 @@ async function makeSession(secret) {
   return payload + '.' + b64(await crypto.subtle.sign('HMAC', await hmacKey(secret), enc.encode(payload)));
 }
 
+// Returns the session's exp (seconds) when valid, else false.
 async function validSession(req, secret) {
   const token = (req.headers.get('cookie') || '').match(new RegExp('(?:^|;\\s*)' + COOKIE + '=([^;]+)'))?.[1];
   if (!token || !secret) return false;
   try {
     const [payload, sig] = token.split('.');
     if (!(await crypto.subtle.verify('HMAC', await hmacKey(secret), unb64(sig), enc.encode(payload)))) return false;
-    return JSON.parse(new TextDecoder().decode(unb64(payload))).exp > Date.now() / 1000;
+    const { exp } = JSON.parse(new TextDecoder().decode(unb64(payload)));
+    return typeof exp === 'number' && exp > Date.now() / 1000 ? exp : false;
   } catch { return false; }
 }
 
 const cookie = (url, value, age) =>
-  `${COOKIE}=${value}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${age}${url.protocol === 'https:' ? '; Secure' : ''}`;
+  `${COOKIE}=${value}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${age}; Expires=${new Date(age ? Date.now() + age * 1000 : 0).toUTCString()}${url.protocol === 'https:' ? '; Secure' : ''}`;
 
 // Split rows into JSON strings below D1's per-value limit; json_each keeps query count low (free tier: 50/request).
 function chunks(rows) {
@@ -73,6 +75,15 @@ async function push(env, data) {
         SELECT ?1, json_extract(value,'$.name'), json_extract(value,'$.content'), json_extract(value,'$.updated_at') FROM json_each(?2)`).bind(c.id, j)),
     ]);
     count++;
+  }
+  const prune = Array.isArray(data.prune_ids) ? data.prune_ids.filter(i => typeof i === 'string') : [];
+  if (prune.length) {
+    // Explicit child deletes (no reliance on cascade); json_each keeps it at 3 queries for any number of ids.
+    // Conversations holding unsynced mobile messages are kept whole until the PC has pulled them.
+    const ids = JSON.stringify(prune);
+    const pending = `(SELECT conversation_id FROM messages WHERE source='mobile' AND synced_to_pc=0)`;
+    await db.batch([['messages', 'conversation_id'], ['artifacts', 'conversation_id'], ['conversations', 'id']]
+      .map(([table, col]) => db.prepare(`DELETE FROM ${table} WHERE ${col} IN (SELECT value FROM json_each(?1)) AND ${col} NOT IN ${pending}`).bind(ids)));
   }
   return json({ ok: true, count });
 }
@@ -170,7 +181,16 @@ async function api(req, env, url) {
   }
   if (path === '/api/logout' && method === 'POST') return json({ ok: true }, 200, { 'set-cookie': cookie(url, '', 0) });
 
-  if (!(await validSession(req, env.APP_PASSPHRASE))) return fail(401, 'Unauthorized');
+  const exp = await validSession(req, env.APP_PASSPHRASE);
+  if (!exp) return fail(401, 'Unauthorized');
+  const res = await authed(req, env, url);
+  // Sliding session: once past half its lifetime, reissue a fresh 30-day cookie.
+  if (exp - Date.now() / 1000 < TTL / 2) res.headers.append('set-cookie', cookie(url, await makeSession(env.APP_PASSPHRASE), TTL));
+  return res;
+}
+
+async function authed(req, env, url) {
+  const path = url.pathname, method = req.method;
   if (path === '/api/me' && method === 'GET') return json({ ok: true, models: { flash: env.GEMINI_FLASH_MODEL, pro: env.GEMINI_PRO_MODEL } });
   if (path === '/api/conversations' && method === 'GET') {
     const { results } = await env.DB.prepare(`SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id AND m.source='mobile') AS mobile_count
@@ -236,6 +256,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .msg{max-width:min(90%,760px);padding:10px 12px;border-radius:12px;background:#161b22;border:1px solid #30363d;overflow-wrap:anywhere;flex-shrink:0}
 .msg.user{align-self:flex-end;background:#132d4f;border-color:#1f6feb}
 .meta{font-size:11px;color:#8b949e;margin-bottom:4px}
+.submeta{font-size:11px;color:#8b949e;margin-top:6px}
 pre{background:#010409;border:1px solid #30363d;border-radius:8px;padding:10px;overflow-x:auto;margin:6px 0;font-size:13px}
 code{font-family:ui-monospace,Consolas,monospace;background:#6e768140;border-radius:4px;padding:0 4px}pre code{background:none;padding:0}
 #composer{display:flex;gap:8px;padding:10px;padding-bottom:max(10px,env(safe-area-inset-bottom));border-top:1px solid #30363d;align-items:flex-end}
@@ -251,14 +272,15 @@ aside{position:fixed;inset:0 auto 0 0;width:85%;z-index:2;transform:translateX(-
 .open aside{transform:none}.open #scrim{display:block;position:fixed;inset:0;background:#0009;z-index:1}}
 </style></head><body>
 <div id="login" hidden><form id="loginForm"><h1>AGY Bridge</h1>
-<input id="pass" type="password" placeholder="Passphrase" autocomplete="current-password" required>
+<input type="text" name="username" value="agy-bridge" autocomplete="username" style="display:none" readonly>
+<input id="pass" name="password" type="password" placeholder="Passphrase" autocomplete="current-password" required>
 <button class="primary">Sign in</button><p id="loginErr" class="err"></p></form></div>
 <div id="app" hidden>
 <aside><header><h2>Conversations</h2><button id="refresh" title="Refresh">&#8635;</button><button id="logout">Logout</button></header><ul id="list"></ul></aside>
 <div id="scrim"></div>
 <main><header><button id="menu">&#9776;</button><h2 id="title">Select a conversation</h2><button id="artBtn" hidden>Artifacts</button></header>
 <div id="msgs"></div><div id="status"></div>
-<form id="composer" hidden><textarea id="input" rows="2" maxlength="12000" placeholder="Message (read-only continuation)"></textarea>
+<form id="composer" hidden><textarea id="input" rows="2" maxlength="12000" placeholder="Message..."></textarea>
 <button type="button" id="model">Flash</button><button id="send" class="primary">Send</button></form></main></div>
 <dialog id="arts"><header><h2>Artifacts</h2><button id="artClose">Close</button></header><div id="artList"></div></dialog>
 <script nonce="__NONCE__">
@@ -277,7 +299,7 @@ const when = s => { const d = new Date(s); return isNaN(d) ? '' : d.toLocaleStri
 
 function showLogin() { $('app').hidden = true; $('login').hidden = false; }
 async function api(path, data) {
-  const res = await fetch(path, data ? {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(data)} : {});
+  const res = await fetch(path, Object.assign({credentials:'same-origin'}, data ? {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(data)} : {}));
   const out = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== '/api/login') showLogin();
   if (!res.ok) throw new Error(out.error || 'HTTP ' + res.status);
@@ -293,9 +315,13 @@ async function loadList() {
     || '<li>No conversations yet. Run the PC sync.</li>';
 }
 
-const bubble = m => '<div class="msg ' + (m.role === 'user' ? 'user' : '') + '"><div class="meta">' +
-  (m.role === 'user' ? 'You' : 'Assistant') + (m.source === 'mobile' ? ' [Mobile]' : '') + ' &middot; ' + esc(when(m.created_at)) +
-  '</div>' + md(m.content) + '</div>';
+const META = /(?:^|\n)\[\[meta: ([^\n]*)\]\]\s*$/;
+const bubble = m => {
+  const meta = m.content.match(META);
+  return '<div class="msg ' + (m.role === 'user' ? 'user' : '') + '"><div class="meta">' +
+    (m.role === 'user' ? 'You' : 'Assistant') + (m.source === 'mobile' ? ' [Mobile]' : '') + ' &middot; ' + esc(when(m.created_at)) +
+    '</div>' + md(m.content.replace(META, '')) + (meta ? '<div class="submeta">' + esc(meta[1]) + '</div>' : '') + '</div>';
+};
 const bottom = () => { $('msgs').scrollTop = $('msgs').scrollHeight; };
 
 async function openConv(id) {

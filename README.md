@@ -58,6 +58,7 @@ If PowerShell blocks the scripts: `powershell -ExecutionPolicy Bypass -File setu
 - **Privacy:** conversation text and `.md` artifacts are stored in your D1 database, and chat context is sent to the Gemini API. Secret scrubbing is pattern-based and best-effort; review `--dry-run` output and do not rely on it for sensitive projects.
 - **Passphrase:** there is no login rate limit and it also signs session cookies, so use a long random value. Changing it logs out all devices.
 - **Titles and pins:** read from Antigravity only when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set (run the sync from an Antigravity terminal), then cached. Otherwise the title is the first user message.
+- **Subagents:** subagent conversations (a parent conversation, or no user messages) appear only while running or changed in the last 60 s; afterwards they are deleted from D1.
 - **Models:** set `GEMINI_FLASH_MODEL` / `GEMINI_PRO_MODEL` in `wrangler.jsonc`. If chat returns a Gemini 404, the model has been retired; use a current ID and redeploy.
 - **Reset:** after recreating the D1 database, delete `sync/.sync_state.json` to upload everything again.
 - **Local dev:** put the three secrets in `worker/.dev.vars`, run `npx wrangler d1 execute agy-mobile-bridge --local --file=schema.sql`, then `npm run dev`.

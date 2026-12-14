@@ -10,6 +10,15 @@ PROJECTS_ROOT = Path("c:/projects")
 STATE_FILE, LOG_FILE, HANDOFF = HERE / ".sync_state.json", HERE / "sync.log", "mobile_handoff.md"
 LOCK_NAME = ".sync.lock"  # lives next to STATE_FILE
 MSG_CAP, MAX_TURNS, ART_CAP, MAX_ARTS = 12000, 80, 16000, 30
+FMT = 2  # message format version: hashed into payloads, so bumping it re-pushes everything
+ACTIVE_SECS, PRUNE_BATCH = 60, 500
+REQUEST_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>")
+# Wrapper blocks: SKILL or ALL_CAPS_WITH_UNDERSCORES, so ordinary XML/HTML typed by the user survives.
+WRAPPER_RE = re.compile(r"<(SKILL|[A-Z]+(?:_[A-Z]+)+)(?:\s[^>]*)?>[\s\S]*?</\1>")
+META_BLOCK_RE = re.compile(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>([\s\S]*?)</\1>")
+SLASH_RE = re.compile(r"(/[a-z0-9_-]+)\s+is a \[Slash Command\]")
+MODEL_RE = re.compile(r"Model Selection`?[^\n]*?\bto\s+`?([^\n`]+?)(?=`|\.(?:\s|$)|\n|$)")
+META_LINE_RE = re.compile(r"(?:^|\n)\[\[meta: [^\n]*\]\]\s*$")
 LITERAL_SECRETS = []  # runtime values (e.g. configured sync_token) always redacted verbatim
 ROLES = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -87,6 +96,22 @@ def strings(obj):
             yield from strings(v)
 
 
+def format_user_input(content):
+    """Keep what the user typed; reduce injected XML context to a trailing [[meta: ...]] line."""
+    requests = REQUEST_RE.findall(content)
+    text = "\n\n".join(r.strip() for r in requests) if requests else WRAPPER_RE.sub("", content)
+    blocks = "\n".join(body for _, body in META_BLOCK_RE.findall(REQUEST_RE.sub("", content)))
+    tags = list(dict.fromkeys(SLASH_RE.findall(blocks)))
+    models = MODEL_RE.findall(blocks)
+    if models:
+        tags.append("Model: " + models[-1].strip())
+    text = clean(text.strip(), MSG_CAP)
+    if tags:  # appended after the cap so truncation can't cut the marker
+        meta = " ".join(clean(" · ".join(tags), 300).split())
+        text = f"{text}\n[[meta: {meta}]]".lstrip()
+    return text
+
+
 def scan_transcript(path, conv_id=None):
     """-> (last MAX_TURNS messages, referenced PROJECT-SUMMARY paths)."""
     conv_id = conv_id or Path(path).parents[2].name
@@ -101,7 +126,9 @@ def scan_transcript(path, conv_id=None):
         step = rec.get("step_index")
         mid = f"{conv_id}:{step if step is not None else f'L{n}'}"
         last_ts = iso(rec.get("created_at")) or last_ts
-        msgs[mid] = {"id": mid, "role": role, "content": clean(content, MSG_CAP), "created_at": last_ts}
+        content = format_user_input(content) if role == "user" else clean(content, MSG_CAP)
+        if content:
+            msgs[mid] = {"id": mid, "role": role, "content": content, "created_at": last_ts}
     return list(msgs.values())[-MAX_TURNS:], sorted(summaries)
 
 
@@ -158,6 +185,8 @@ def list_conversations():
                 "project_id": md.get("projectId") or "",
                 "pinned": bool(ann.get("pinned") or ann.get("starred")),
                 "mobile": "mobile" in tags,
+                "is_subagent": bool(md.get("parentConversationId")),
+                "running": st.get("runState") == "RUN_STATE_RUNNING",
             }
         return meta
     except Exception as e:  # optional source: never fail the sync
@@ -165,30 +194,53 @@ def list_conversations():
         return {}
 
 
-def discover(brain, meta, max_recent, max_pinned=25):
-    """Most recent max_recent transcripts plus pinned/mobile-tagged ones (at most max_pinned pinned overall)."""
+def has_user_input(path, sig, cache):
+    """Whole-file check (not just the last MAX_TURNS); re-read only while still False and changed."""
+    known = cache.setdefault(":user", {})  # ':' can't occur in a conversation id
+    if known.get(path) is not True and known.get(path) != sig:
+        found = any(rec.get("type") == "USER_INPUT" for _, rec in iter_records(path))
+        known[path] = True if found else sig
+    return known[path] is True
+
+
+def discover(brain, meta, max_recent, max_pinned=25, cache=None, prune=None):
+    """Most recent max_recent user conversations plus pinned/mobile-tagged ones (at most max_pinned pinned overall).
+    Subagents are returned only while active, without using those slots; inactive ids are appended to prune."""
+    cache = {} if cache is None else cache
     found = []
     for t in brain.glob("*/.system_generated/logs/transcript.jsonl"):
         cid = t.parents[2].name
         if SAFE_ID.fullmatch(cid):
             try:
-                found.append((t.stat().st_mtime, cid, t))
+                st = t.stat()
+                found.append((st.st_mtime, cid, t, (st.st_mtime_ns, st.st_size)))
             except OSError:
                 pass
     found.sort(reverse=True)
-    out, pins = [], 0
-    for i, (_, cid, t) in enumerate(found):
-        pinned = bool(meta.get(cid, {}).get("pinned") or meta.get(cid, {}).get("mobile"))
-        if i < max_recent or (pinned and pins < max_pinned):
+    out, recent, pins = [], 0, 0
+    for mtime, cid, t, sig in found:
+        info = meta.get(cid, {})
+        pinned = bool(info.get("pinned") or info.get("mobile"))  # pinned/mobile-tagged: never pruned
+        try:
+            subagent = not pinned and (info.get("is_subagent") or not has_user_input(t, sig, cache))
+        except OSError:
+            continue
+        if subagent:
+            if info.get("running") or time.time() - mtime < ACTIVE_SECS:
+                out.append((cid, t))
+            elif prune is not None:
+                prune.append(cid)
+            continue
+        if recent < max_recent or (pinned and pins < max_pinned):
             out.append((cid, t))
             pins += pinned
+        recent += 1
     return out
 
 
 def derive_title(msgs):
-    text = next((m["content"] for m in msgs if m["role"] == "user"), "")
-    tagged = re.search(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>", text)
-    lines = (tagged.group(1) if tagged else text).strip().splitlines()
+    texts = (META_LINE_RE.sub("", m["content"]).strip() for m in msgs if m["role"] == "user")
+    lines = next((t for t in texts if t), "").splitlines()
     return lines[0][:80] if lines else ""
 
 
@@ -224,6 +276,7 @@ def build_payload(cid, transcript, meta, cache, pushed_hash=None):
     if not msgs and not arts:
         return None
     payload = {
+        "fmt": FMT,
         "id": cid,
         "title": clean(info.get("title") or derive_title(msgs) or cid, 200),
         "project_id": info.get("project_id", ""),
@@ -304,6 +357,26 @@ def push_changed(payloads, state, post):
     return pushed
 
 
+def prune_remote(ids, state, cache, post):
+    """Delete inactive subagents remotely: once per process, and again after any re-upload."""
+    sent = cache.setdefault(":pruned", set())
+    sent.intersection_update(ids)  # an id that became active again must be pruned again later
+    todo = [i for i in ids if i not in sent or i in state["hashes"]]
+    done = 0
+    for n in range(0, len(todo), PRUNE_BATCH):
+        batch = todo[n:n + PRUNE_BATCH]
+        try:
+            post({"prune_ids": batch})
+        except Exception as e:
+            log(f"prune failed: {e}")
+            break
+        sent.update(batch)
+        for i in batch:
+            state["hashes"].pop(i, None)
+        done += len(batch)
+    return done
+
+
 def write_mobile_handoff(brain, conv_id, messages):
     """Append unseen messages; return ids now persisted (new or already present) for ack."""
     if not SAFE_ID.fullmatch(conv_id):
@@ -350,12 +423,15 @@ def pull_replies(call, brain):
 
 def run_cycle(cfg, call, cache, dry_run=False):
     state = load_state()
+    for info in state["meta"].values():
+        info.pop("running", None)  # a cached run state is stale; only trust a fresh listing
     if not dry_run:
         state["meta"].update(list_conversations())  # cached so standalone runs keep titles/pins
         if state.get("worker_url") != cfg["worker_url"]:
             state.update(worker_url=cfg["worker_url"], hashes={})
-    payloads = []
-    for cid, transcript in discover(BRAIN, state["meta"], int(cfg.get("max_recent", 15)), int(cfg.get("max_pinned", 25))):
+    payloads, prune = [], []
+    for cid, transcript in discover(BRAIN, state["meta"], int(cfg.get("max_recent", 15)), int(cfg.get("max_pinned", 25)),
+                                    cache, prune):
         try:  # dry runs always build full payloads for the summary
             payload = build_payload(cid, transcript, state["meta"], cache, None if dry_run else state["hashes"].get(cid))
         except OSError as e:
@@ -367,13 +443,17 @@ def run_cycle(cfg, call, cache, dry_run=False):
         for p in payloads:
             status = "unchanged" if state["hashes"].get(p["id"]) == p["content_hash"] else "changed"
             log(f"{p['id']} [{status}] pinned={p['pinned']} msgs={len(p['messages'])} artifacts={len(p['artifacts'])} :: {p['title']}")
-        log(f"dry run: {len(payloads)} conversation(s), nothing sent")
+        log(f"dry run: {len(payloads)} conversation(s), {len(prune)} inactive subagent(s) to prune, nothing sent")
         return
-    pushed = push_changed(payloads, state, lambda d: call("/api/sync/push", d))
+    post = lambda d: call("/api/sync/push", d)
+    pushed = push_changed(payloads, state, post)
     save_state(state)
-    pulled = pull_replies(call, BRAIN)
-    if pushed or pulled:
-        log(f"pushed {pushed} conversation(s), pulled {pulled} mobile message(s)")
+    pulled = pull_replies(call, BRAIN)  # before pruning, which also deletes mobile replies
+    pruned = prune_remote(prune, state, cache, post)
+    if pruned:
+        save_state(state)
+    if pushed or pulled or pruned:
+        log(f"pushed {pushed} conversation(s), pulled {pulled} mobile message(s), pruned {pruned} subagent(s)")
 
 
 def main(argv=None):

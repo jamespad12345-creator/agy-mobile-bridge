@@ -4,7 +4,7 @@ Cloudflare Workers + D1 mobile PWA and pure-Python PC sync daemon that mirrors l
 
 ## Components
 - `worker/` — Self-contained Cloudflare Worker (`src/index.js`), D1 schema (`schema.sql`), `wrangler.jsonc`, and dark-mode mobile PWA with passphrase HttpOnly cookie login, Flash/Pro model toggle, artifacts viewer, and Gemini API proxy.
-- `sync/` — Zero-dependency Python 3 sync daemon/CLI (`sync.py` + 11 unit tests in `test_sync.py`):
+- `sync/` — Zero-dependency Python 3 sync daemon/CLI (`sync.py` + unit tests in `test_sync.py`):
   - Discovers recent + pinned/mobile-tagged Antigravity conversations (`~/.gemini/antigravity/brain/`) and `ConversationService` metadata.
   - Scrubs secrets/tokens (API keys, private keys, URL credentials, env/JSON secrets, and runtime literal `sync_token`) before upload.
   - Uses stat-signature caching (`mtime_ns`, `size`) so unchanged conversations incur zero disk reads or regex work on 10 s polls.

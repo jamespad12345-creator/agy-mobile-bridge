@@ -181,6 +181,58 @@ class SyncTest(unittest.TestCase):
         got = [cid for cid, _ in sync.discover(self.brain, meta, max_recent=1, max_pinned=3)]
         self.assertEqual(got, ["c5", "c4", "c3"])
 
+    def test_user_input_cleaning(self):
+        raw = ("<USER_REQUEST>\nfix the <b>login</b> bug\n</USER_REQUEST>\n"
+               "<ADDITIONAL_METADATA>\nThe current local time is 2026-01-01T00:00:00Z.\n"
+               "/grill-me is a [Slash Command]:\n<GRILL_ME>\ninterview blob\n</GRILL_ME>\n"
+               "<SKILL>\nskill blob\n</SKILL>\n</ADDITIONAL_METADATA>\n"
+               "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to "
+               "Gemini 3.1 Pro (High). No need to comment.\n</USER_SETTINGS_CHANGE>")
+        path = self.transcript([{"step_index": 0, "type": "USER_INPUT", "content": raw}])
+        content = sync.parse_transcript(path)[0]["content"]
+        self.assertEqual(content, "fix the <b>login</b> bug\n[[meta: /grill-me · Model: Gemini 3.1 Pro (High)]]")
+        self.assertEqual(sync.derive_title([{"role": "user", "content": content}]), "fix the <b>login</b> bug")
+        self.assertEqual(sync.format_user_input("hello\n<ADDITIONAL_METADATA>\nnoise\n</ADDITIONAL_METADATA>"), "hello")
+        self.assertEqual(sync.build_payload("conv-1", path, {}, {})["fmt"], sync.FMT)
+
+    def test_subagent_filtering(self):
+        reply = {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "working"}
+        ask = {"step_index": 0, "type": "USER_INPUT", "content": "hi"}
+        for cid, rec in (("user", ask), ("idle", reply), ("fresh", reply), ("running", reply), ("child", ask)):
+            path = self.transcript([rec], cid)
+            if cid != "fresh":
+                os.utime(path, (1000, 1000))
+        meta = {"running": {"running": True}, "child": {"is_subagent": True}}
+        prune = []
+        got = {cid for cid, _ in sync.discover(self.brain, meta, max_recent=1, prune=prune)}
+        self.assertEqual(got, {"user", "fresh", "running"})  # active subagents don't use up max_recent
+        self.assertEqual(sorted(prune), ["child", "idle"])
+
+        sent = []
+        call = lambda path, data=None: sent.append(data) or {} if path.endswith("/push") else {}
+        cfg, cache = {"worker_url": "https://w.example"}, {}
+        state_file = self.brain / ".sync_state.json"
+        sync.save_state({"hashes": {}, "meta": {"idle": {"running": True}, "child": {"is_subagent": True}},
+                         "worker_url": cfg["worker_url"]}, state_file)
+        with mock.patch.object(sync, "BRAIN", self.brain), mock.patch.object(sync, "STATE_FILE", state_file), \
+                mock.patch.object(sync, "list_conversations", return_value={}), mock.patch.object(sync, "log"):
+            sync.run_cycle(cfg, call, cache)
+            sync.run_cycle(cfg, call, cache)
+        prunes = [sorted(d["prune_ids"]) for d in sent if "prune_ids" in d]
+        self.assertEqual(prunes, [["child", "idle", "running"]])  # sent once; cached "running" is ignored
+        self.assertEqual({d["conversations"][0]["id"] for d in sent if "conversations" in d}, {"user", "fresh"})
+
+    def test_pinned_subagent_not_pruned(self):
+        reply = {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "working"}
+        for cid in ("pinned-sub", "mobile-sub", "plain-sub"):
+            os.utime(self.transcript([reply], cid), (1000, 1000))  # idle subagents
+        meta = {"pinned-sub": {"is_subagent": True, "pinned": True}, "mobile-sub": {"mobile": True},
+                "plain-sub": {"is_subagent": True}}
+        prune = []
+        got = {cid for cid, _ in sync.discover(self.brain, meta, max_recent=0, prune=prune)}
+        self.assertEqual(prune, ["plain-sub"])
+        self.assertEqual(got, {"pinned-sub", "mobile-sub"})  # kept via pinned slots
+
 
 if __name__ == "__main__":
     unittest.main()
